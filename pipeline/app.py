@@ -5,6 +5,7 @@ import torch
 import pandas as pd
 import cv2
 import numpy as np
+import uvicorn
 from datetime import datetime
 import tempfile
 import shutil
@@ -1089,5 +1090,4 @@ async def debug_image(file: UploadFile = File(...)):
         )
 
 if __name__ == "__main__":
-    import uvicorn
     uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=False)
