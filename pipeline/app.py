@@ -595,6 +595,7 @@ async def get_session_details(session_id: str):
         defective_count = len(session_data[session_data['defect_label'] == 'defective'])
         non_defective_count = len(session_data[session_data['defect_label'] == 'not defective'])
         total_products = len(session_data)
+        video_name=f"{session_id}_annotated_video.mp4"
         
         # Get defective products with timestamps
         defective_data = session_data[session_data['defect_label'] == 'defective']
@@ -610,6 +611,7 @@ async def get_session_details(session_id: str):
         
         return JSONResponse(content={
             "session_id": session_id,
+            "video_name": video_name,
             "total_products": total_products,
             "defective_count": defective_count,
             "non_defective_count": non_defective_count,
