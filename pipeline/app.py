@@ -8,11 +8,11 @@ import numpy as np
 import uvicorn
 from datetime import datetime
 import tempfile
-import shutil
+import time
 from fastapi import FastAPI, UploadFile, File
-from fastapi.responses import JSONResponse ,FileResponse
+from fastapi.responses import JSONResponse, FileResponse
 from PIL import Image, ImageDraw, ImageFont
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Optional
 from groundingdino.util.slconfig import SLConfig
 from groundingdino.models import build_model
 from groundingdino.util.utils import clean_state_dict
@@ -26,20 +26,18 @@ app = FastAPI(title="Box Detection & Defect Classification API")
 CONFIG_PATH = "GroundingDINO_SwinT_OGC.py"
 WEIGHTS_PATH = "groundingdino_swint_ogc.pth"
 DEFECT_MODEL_PATH = "best.pth"
-FULL_IMAGES_FOLDER = "full_images"
-CROPS_FOLDER = "crops"
-ANNOTATED_FOLDER = "annotated"
-VIDEO_FRAMES_FOLDER = "video_frames"
 VIDEO_RESULTS_FOLDER = "video_results"
 CSV_PATH = "detection_results.csv"
 
-# Create directories
-for folder in [FULL_IMAGES_FOLDER, CROPS_FOLDER, ANNOTATED_FOLDER, VIDEO_FRAMES_FOLDER, VIDEO_RESULTS_FOLDER]:
-    os.makedirs(folder, exist_ok=True)
+# Create only video results directory
+os.makedirs(VIDEO_RESULTS_FOLDER, exist_ok=True)
 
 # Device configuration
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print(f"Using device: {device}")
+
+# Global dictionary to track QR IDs and their defect status per session
+session_qr_tracker = {}
 
 class EfficientNetDefectModel(nn.Module):
     def __init__(self):
@@ -103,102 +101,59 @@ def load_defect_model():
 grounding_dino_model = load_grounding_dino()
 defect_model = load_defect_model()
 
-def preprocess_image(file_data: bytes) -> np.ndarray:
-    """Convert uploaded file to numpy array"""
-    image_stream = io.BytesIO(file_data)
-    img = Image.open(image_stream)
-    img.verify()
-    
-    image_stream.seek(0)
-    img = Image.open(image_stream)
-    img_rgb = img.convert("RGB")
-    img_array = np.array(img_rgb)
-    
-    if len(img_array.shape) != 3 or img_array.shape[2] != 3:
-        raise ValueError(f"Invalid image shape: {img_array.shape}")
-    
-    return img_array
-
 def get_highest_confidence_detection(boxes: torch.Tensor, logits: torch.Tensor, 
                                    phrases: List[str]) -> Tuple[torch.Tensor, torch.Tensor, List[str]]:
-    """
-    Keep only the detection with the highest confidence score
-    """
+    """Keep only the detection with the highest confidence score"""
     if len(boxes) == 0:
         return boxes, logits, phrases
     
-    # Find the index with highest confidence
     highest_conf_idx = torch.argmax(logits).item()
-    
-    # Keep only the highest confidence detection
     best_box = boxes[highest_conf_idx:highest_conf_idx+1]
     best_logit = logits[highest_conf_idx:highest_conf_idx+1]
     best_phrase = [phrases[highest_conf_idx]]
     
-    print(f"Selected highest confidence detection: {best_phrase[0]} with confidence {best_logit[0]:.3f}")
-    print(f"Filtered from {len(boxes)} to 1 detection")
-    
     return best_box, best_logit, best_phrase
 
-def detect_boxes(image: np.ndarray) -> tuple:
-    """Detect boxes using GroundingDINO with single label per object"""
+def detect_boxes_in_frame(frame: np.ndarray) -> tuple:
+    """Detect boxes using GroundingDINO in a single frame"""
     import tempfile
     
-    # Create temp file without auto-delete to handle Windows file locking
     with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as tmp_file:
         temp_path = tmp_file.name
     
     try:
-        # Convert RGB to BGR for OpenCV saving
-        image_bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-        cv2.imwrite(temp_path, image_bgr)
+        frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+        cv2.imwrite(temp_path, frame_bgr)
         
-        # Load image using the same method as your working code
         image_source, processed_image = load_image(temp_path)
         
-        # Predict with multiple box types
         boxes, logits, phrases = predict(
             model=grounding_dino_model,
             image=processed_image,
             caption="cardboard box, plastic box, paper box, carton box, box",
-            box_threshold=0.35,  # Lowered threshold to catch more detections
-            text_threshold=0.20,  # Lowered threshold
+            box_threshold=0.35,
+            text_threshold=0.20,
             device=device
         )
         
-        print(f"Raw detections: {len(boxes)} boxes with phrases: {phrases}")
-        
         if len(boxes) > 0:
-            # Keep only the highest confidence detection
-            boxes, logits, phrases = get_highest_confidence_detection(
-                boxes, logits, phrases
-            )
-            
-            print(f"After filtering: {len(boxes)} box with phrase: {phrases}")
+            boxes, logits, phrases = get_highest_confidence_detection(boxes, logits, phrases)
         
         return boxes, logits, phrases
         
     finally:
-        # Clean up temp file - use try/except for Windows compatibility
         try:
             if os.path.exists(temp_path):
                 os.unlink(temp_path)
-        except (OSError, PermissionError) as e:
-            print(f"Warning: Could not delete temp file {temp_path}: {e}")
-            # Try again after a small delay
-            import time
-            time.sleep(0.1)
-            try:
-                os.unlink(temp_path)
-            except:
-                pass  # If still can't delete, just continue
+        except (OSError, PermissionError):
+            pass
 
-def crop_boxes_from_image(image_source: np.ndarray, boxes: torch.Tensor) -> List[np.ndarray]:
+def crop_boxes_from_frame(frame: np.ndarray, boxes: torch.Tensor) -> List[np.ndarray]:
     """Extract crops from detected boxes"""
     if len(boxes) == 0:
         return []
     
-    h, w, _ = image_source.shape
+    h, w, _ = frame.shape
     boxes = boxes * torch.Tensor([w, h, w, h]).to(boxes.device)
     
     xyxy = torch.zeros_like(boxes)
@@ -217,119 +172,29 @@ def crop_boxes_from_image(image_source: np.ndarray, boxes: torch.Tensor) -> List
     crops = []
     for x1, y1, x2, y2 in xyxy:
         if x2 > x1 and y2 > y1:
-            crop = image_source[y1:y2, x1:x2]
+            crop = frame[y1:y2, x1:x2]
             if crop.shape[0] > 0 and crop.shape[1] > 0:
                 crops.append(crop)
     
     return crops
 
-
-def create_annotated_video(frames_results: List[Dict[str, Any]], original_video_path: str, 
-                          session_id: str, fps: int = 30) -> str:
-    """
-    Create annotated video from processed frames
-    Args:
-        frames_results: List of frame processing results
-        original_video_path: Path to original video file
-        session_id: Session ID for output filename
-        fps: Output video FPS
-    Returns:
-        Path to annotated video file
-    """
-    if not frames_results:
-        raise ValueError("No frames to process")
-    
-    # Output video path
-    output_video_path = os.path.join(VIDEO_RESULTS_FOLDER, f"{session_id}_annotated_video.mp4")
-    
-    # Get video info from original
-    cap = cv2.VideoCapture(original_video_path)
-    original_fps = int(cap.get(cv2.CAP_PROP_FPS))
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    
-    print(f"Original video: {width}x{height}, {original_fps} FPS, {total_frames} frames")
-    
-    # Create video writer
-    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    out = cv2.VideoWriter(output_video_path, fourcc, fps, (width, height))
-    
-    if not out.isOpened():
-        cap.release()
-        raise RuntimeError(f"Could not open video writer for {output_video_path}")
-    
-    # Create lookup for annotated frames by frame number
-    annotated_frames = {}
-    for result in frames_results:
-        frame_num = result['frame_number']
-        # Load annotated frame
-        annotated_path = result['annotated_path']
-        if os.path.exists(annotated_path):
-            annotated_img = cv2.imread(annotated_path)
-            if annotated_img is not None:
-                # Resize to match video dimensions if needed
-                if annotated_img.shape[:2] != (height, width):
-                    annotated_img = cv2.resize(annotated_img, (width, height))
-                annotated_frames[frame_num] = annotated_img
-    
-    print(f"Loaded {len(annotated_frames)} annotated frames")
-    
-    # Process all frames
-    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)  # Reset to beginning
-    current_frame = 0
-    frames_written = 0
-    
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        
-        # Use annotated frame if available, otherwise original frame
-        if current_frame in annotated_frames:
-            output_frame = annotated_frames[current_frame]
-            print(f"Using annotated frame {current_frame}")
-        else:
-            output_frame = frame
-        
-        # Write frame to output video
-        out.write(output_frame)
-        frames_written += 1
-        
-        if frames_written % 100 == 0:
-            print(f"Written {frames_written}/{total_frames} frames...")
-        
-        current_frame += 1
-    
-    # Clean up
-    cap.release()
-    out.release()
-    
-    print(f"Annotated video saved to: {output_video_path}")
-    print(f"Total frames written: {frames_written}")
-    
-    return output_video_path
-
-
-def read_qr_code(image: np.ndarray) -> str:
-    """Read QR code from image, return random UUID if not found"""
+def read_qr_code(image: np.ndarray) -> Optional[str]:
+    """Read QR code from image, return None if not found"""
     try:
         detector = cv2.QRCodeDetector()
         data, _, _ = detector.detectAndDecode(image)
         if data and data.strip():
             return data.strip()
         else:
-            # Generate random QR code if not found
-            return f"QR_{str(uuid.uuid4())[:8]}"
+            return None
     except Exception as e:
-        print(f"Error reading QR code: {e}")
-        return f"QR_{str(uuid.uuid4())[:8]}"
+        return None
 
-def classify_defect(crop: np.ndarray) -> Tuple[str, float]:
-    """Classify crop as defective or not defective, return label and confidence"""
+def classify_defect(crop: np.ndarray) -> str:
+    """Classify crop as defective or not defective"""
     try:
         if crop.shape[0] == 0 or crop.shape[1] == 0:
-            return "unknown", 0.0
+            return "unknown"
         
         img = cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)
         img = cv2.resize(img, (224, 224), interpolation=cv2.INTER_LINEAR)
@@ -339,83 +204,68 @@ def classify_defect(crop: np.ndarray) -> Tuple[str, float]:
         with torch.no_grad():
             pred = defect_model(tensor)
             if pred.shape[1] == 2:
-                # Multi-class output
-                probabilities = torch.softmax(pred, dim=1)
                 predicted_class = pred.argmax(dim=1).item()
-                confidence = probabilities[0, predicted_class].item()
                 label = "defective" if predicted_class == 1 else "not defective"
             else:
-                # Binary output
                 sigmoid_output = torch.sigmoid(pred).item()
-                confidence = max(sigmoid_output, 1 - sigmoid_output)  # Get confidence as max probability
-                label = "defective" if sigmoid_output > 0.5 else "not defective"
+                label = "defective" if sigmoid_output > 0.9414017796516418 else "not defective"
         
-        return label, confidence
+        return label
     except Exception as e:
-        print(f"Error in defect classification: {e}")
-        return "unknown", 0.0
+        return "unknown"
 
-def custom_annotate(image_source: np.ndarray, boxes: torch.Tensor, logits: torch.Tensor, 
-                   phrases: List[str], defect_results: List[Tuple[str, float]]) -> np.ndarray:
-    """
-    Custom annotation function that combines class labels and defect detection results
-    """
-    # Convert numpy array to PIL Image
-    if isinstance(image_source, np.ndarray):
-        if image_source.dtype != np.uint8:
-            image_source = (image_source * 255).astype(np.uint8)
-        pil_img = Image.fromarray(image_source)
+def custom_annotate_frame(frame: np.ndarray, boxes: torch.Tensor, 
+                         phrases: List[str], defect_label: str, has_qr: bool = True) -> np.ndarray:
+    """Custom annotation function without confidence scores"""
+    if isinstance(frame, np.ndarray):
+        if frame.dtype != np.uint8:
+            frame = (frame * 255).astype(np.uint8)
+        pil_img = Image.fromarray(frame)
     else:
-        pil_img = image_source
+        pil_img = frame
     
     draw = ImageDraw.Draw(pil_img)
     
-    # Try to load a font, fallback to default if not available
     try:
-        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 20)
-        small_font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 16)
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 24)
     except:
         try:
-            font = ImageFont.truetype("arial.ttf", 20)
-            small_font = ImageFont.truetype("arial.ttf", 16)
+            font = ImageFont.truetype("arial.ttf", 24)
         except:
             font = ImageFont.load_default()
-            small_font = ImageFont.load_default()
     
-    H, W = pil_img.size[1], pil_img.size[0]  # PIL returns (width, height)
+    H, W = pil_img.size[1], pil_img.size[0]
     
-    for i, (box, logit, phrase) in enumerate(zip(boxes, logits, phrases)):
-        # Convert normalized coordinates to pixel coordinates
+    for i, (box, phrase) in enumerate(zip(boxes, phrases)):
         box = box * torch.tensor([W, H, W, H])
-        box[:2] -= box[2:] / 2  # Convert center to top-left
-        box[2:] += box[:2]      # Convert width/height to bottom-right
+        box[:2] -= box[2:] / 2
+        box[2:] += box[:2]
         
         x1, y1, x2, y2 = box.int().tolist()
         x1, y1, x2, y2 = max(0, x1), max(0, y1), min(W, x2), min(H, y2)
         
-        # Get defect result for this box
-        defect_label, defect_conf = defect_results[i] if i < len(defect_results) else ("unknown", 0.0)
-        
-        # Choose colors based on defect status
-        if defect_label == "defective":
-            box_color = (255, 0, 0)      # Red for defective
-            text_bg_color = (255, 0, 0, 180)  # Semi-transparent red
+        # Color coding based on QR availability and defect status
+        if not has_qr:
+            # Orange for boxes without QR codes
+            box_color = (255, 165, 0)
+            text_bg_color = (255, 165, 0, 200)
+            display_label = f"{phrase}\nNo QR Code"
+        elif defect_label == "defective":
+            box_color = (255, 0, 0)
+            text_bg_color = (255, 0, 0, 200)
+            display_label = f"{phrase}\n{defect_label}"
         elif defect_label == "not defective":
-            box_color = (0, 255, 0)      # Green for not defective  
-            text_bg_color = (0, 255, 0, 180)  # Semi-transparent green
+            box_color = (0, 255, 0)
+            text_bg_color = (0, 255, 0, 200)
+            display_label = f"{phrase}\n{defect_label}"
         else:
-            box_color = (255, 255, 0)    # Yellow for unknown
-            text_bg_color = (255, 255, 0, 180)  # Semi-transparent yellow
+            box_color = (255, 255, 0)
+            text_bg_color = (255, 255, 0, 200)
+            display_label = f"{phrase}\n{defect_label}"
         
-        # Draw bounding box
-        draw.rectangle([x1, y1, x2, y2], outline=box_color, width=3)
+        draw.rectangle([x1, y1, x2, y2], outline=box_color, width=4)
         
-        # Create combined label with class, detection confidence, defect status and defect confidence
-        detection_conf = float(logit)
-        combined_label = f"{phrase} ({detection_conf:.2f})\n{defect_label} ({defect_conf:.2f})"
-        
-        # Calculate text size for background rectangle
-        lines = combined_label.split('\n')
+        lines = display_label.split('\n')
         line_heights = []
         line_widths = []
         
@@ -425,174 +275,187 @@ def custom_annotate(image_source: np.ndarray, boxes: torch.Tensor, logits: torch
             line_heights.append(bbox[3] - bbox[1])
         
         text_width = max(line_widths)
-        text_height = sum(line_heights) + 5 * (len(lines) - 1)  # 5px spacing between lines
+        text_height = sum(line_heights) + 8 * (len(lines) - 1)
         
-        # Position text box (above the detection box if possible, otherwise inside)
         text_x = x1
-        text_y = max(0, y1 - text_height - 10) if y1 - text_height - 10 > 0 else y1 + 5
+        text_y = max(0, y1 - text_height - 15) if y1 - text_height - 15 > 0 else y1 + 8
         
-        # Create a semi-transparent background for better text visibility
         overlay = Image.new('RGBA', pil_img.size, (255, 255, 255, 0))
         overlay_draw = ImageDraw.Draw(overlay)
         
-        # Draw background rectangle
         overlay_draw.rectangle(
-            [text_x - 5, text_y - 5, text_x + text_width + 5, text_y + text_height + 5],
+            [text_x - 8, text_y - 8, text_x + text_width + 8, text_y + text_height + 8],
             fill=text_bg_color
         )
         
-        # Composite overlay with main image
         pil_img = Image.alpha_composite(pil_img.convert('RGBA'), overlay).convert('RGB')
         draw = ImageDraw.Draw(pil_img)
         
-        # Draw text lines
         current_y = text_y
-        for i, line in enumerate(lines):
-            # Use different fonts for different lines if needed
-            current_font = font if i == 0 else small_font
-            draw.text((text_x, current_y), line, fill=(255, 255, 255), font=current_font)
-            current_y += line_heights[i] + 5
+        for line in lines:
+            draw.text((text_x, current_y), line, fill=(255, 255, 255), font=font)
+            current_y += line_heights[lines.index(line)] + 8
     
-    # Convert back to numpy array
     return np.array(pil_img)
 
-def save_image_bgr(path: str, image: np.ndarray):
-    """Save RGB image as BGR for OpenCV"""
-    cv2.imwrite(path, cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+def should_process_qr_id(session_id: str, qr_id: str, defect_label: str) -> bool:
+    """Check if QR ID should be processed and update tracker"""
+    if session_id not in session_qr_tracker:
+        session_qr_tracker[session_id] = {}
+    
+    if qr_id not in session_qr_tracker[session_id]:
+        session_qr_tracker[session_id][qr_id] = defect_label
+        return True
+    else:
+        existing_status = session_qr_tracker[session_id][qr_id]
+        if existing_status == "not defective" and defect_label == "defective":
+            session_qr_tracker[session_id][qr_id] = "defective"
+            return True
+        return False
 
-def extract_frames_from_video(video_path: str, frame_skip: int = 30) -> List[Tuple[np.ndarray, int]]:
-    """
-    Extract frames from video file
-    Args:
-        video_path: Path to video file
-        frame_skip: Process every Nth frame (default 30 = ~1 fps for 30fps video)
-    Returns:
-        List of tuples (frame_array, frame_number)
-    """
-    frames = []
+def process_video_direct(video_path: str, session_id: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """Process video directly and create annotated version"""
     cap = cv2.VideoCapture(video_path)
     
     if not cap.isOpened():
         raise ValueError(f"Could not open video file: {video_path}")
     
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    # Get video properties
     fps = int(cap.get(cv2.CAP_PROP_FPS))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     
-    print(f"Video info: {total_frames} frames, {fps} FPS")
-    print(f"Processing every {frame_skip} frames")
+    print(f"Video: {width}x{height}, {fps} FPS, {total_frames} frames")
     
-    frame_number = 0
-    processed_frames = 0
+    # Setup output video
+    output_video_path = os.path.join(VIDEO_RESULTS_FOLDER, f"{session_id}_annotated_video.mp4")
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    out = cv2.VideoWriter(output_video_path, fourcc, fps, (width, height))
+    
+    if not out.isOpened():
+        cap.release()
+        raise RuntimeError(f"Could not open video writer")
+    
+    # Initialize tracking
+    session_qr_tracker[session_id] = {}
+    results = []
+    frame_count = 0
+    
+    print("Starting video processing...")
+    start_time = time.time()
+    last_update_time = start_time
     
     while True:
         ret, frame = cap.read()
         if not ret:
             break
         
-        # Process every frame_skip frames
-        if frame_number % frame_skip == 0:
-            # Convert BGR to RGB for consistency
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            frames.append((frame_rgb, frame_number))
-            processed_frames += 1
-            
-            if processed_frames % 10 == 0:
-                print(f"Extracted {processed_frames} frames...")
+        frame_count += 1
+        if frame_count % 5 != 0:
+            continue
         
-        frame_number += 1
+        current_time = time.time()
+        
+        # Progress reporting every second
+        if current_time - last_update_time >= 1.0:
+            elapsed = current_time - start_time
+            progress = frame_count / total_frames
+            estimated_total = elapsed / progress if progress > 0 else 0
+            remaining = max(0, estimated_total - elapsed)
+            
+            # Create progress bar
+            bar_length = 50
+            filled_length = int(bar_length * progress)
+            bar = '█' * filled_length + '░' * (bar_length - filled_length)
+            
+            # Format time display
+            elapsed_min, elapsed_sec = divmod(int(elapsed), 60)
+            remaining_min, remaining_sec = divmod(int(remaining), 60)
+            
+            # Print progress with carriage return to update same line
+            print(f"\r[{bar}] {progress*100:.1f}% | "
+                  f"Frame {frame_count}/{total_frames} | "
+                  f"Elapsed {elapsed_min:02d}:{elapsed_sec:02d} | "
+                  f"ETA {remaining_min:02d}:{remaining_sec:02d} | "
+                  f"Detections: {len(results)}", end='', flush=True)
+            
+            last_update_time = current_time
+        
+        # Convert to RGB for processing
+        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        
+        # Detect boxes
+        boxes, logits, phrases = detect_boxes_in_frame(frame_rgb)
+        
+        annotated_frame = frame.copy()  # Default to original frame
+        
+        if len(boxes) > 0:
+            crops = crop_boxes_from_frame(frame_rgb, boxes)
+            
+            if len(crops) > 0:
+                crop = crops[0]
+                defect_label = classify_defect(crop)
+                qr_id = read_qr_code(crop)
+                
+                # Only save to results if QR code was successfully read
+                if qr_id is not None:
+                    # Check if we should process this QR ID
+                    if should_process_qr_id(session_id, qr_id, defect_label):
+                        detection_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        
+                        result = {
+                            "session_id": session_id,
+                            "id": qr_id,
+                            "defect_label": defect_label,
+                            "time": detection_time,
+                            "frame_number": frame_count
+                        }
+                        results.append(result)
+                    
+                    # Annotate frame with QR data
+                    annotated_rgb = custom_annotate_frame(
+                        frame_rgb, boxes, phrases, defect_label, has_qr=True
+                    )
+                else:
+                    # Annotate frame showing no QR code found
+                    annotated_rgb = custom_annotate_frame(
+                        frame_rgb, boxes, phrases, defect_label, has_qr=False
+                    )
+                
+                annotated_frame = cv2.cvtColor(annotated_rgb, cv2.COLOR_RGB2BGR)
+        
+        # Write frame to output video
+        out.write(annotated_frame)
     
     cap.release()
-    print(f"Extracted {len(frames)} frames from {total_frames} total frames")
-    return frames
-
-def process_video_frame(frame: np.ndarray, frame_number: int, session_id: str) -> Dict[str, Any]:
-    """
-    Process a single video frame for box detection
-    Returns result dict if box detected, None otherwise
-    """
-    try:
-        # Detect boxes in frame
-        boxes, logits, phrases = detect_boxes(frame)
-        
-        if len(boxes) == 0:
-            return None  # No boxes detected, skip this frame
-        
-        # Extract crop first to get defect classification
-        crops = crop_boxes_from_image(frame, boxes)
-        
-        if len(crops) == 0:
-            return None  # No valid crops, skip this frame
-        
-        crop = crops[0]  # We only process the highest confidence detection
-        
-        # Classify defect
-        defect_label, defect_confidence = classify_defect(crop)
-        
-        # Create annotated frame with custom annotation
-        annotated_frame = custom_annotate(
-            image_source=frame, 
-            boxes=boxes, 
-            logits=logits, 
-            phrases=phrases,
-            defect_results=[(defect_label, defect_confidence)]
-        )
-        
-        # Read QR code
-        qr_id = read_qr_code(crop)
-        
-        # Generate file paths
-        frame_path = os.path.join(VIDEO_FRAMES_FOLDER, f"{session_id}_frame_{frame_number:06d}.jpg")
-        crop_path = os.path.join(CROPS_FOLDER, f"{session_id}_frame_{frame_number:06d}_crop.jpg")
-        annotated_path = os.path.join(ANNOTATED_FOLDER, f"{session_id}_frame_{frame_number:06d}_annotated.jpg")
-        
-        # Save images
-        save_image_bgr(frame_path, frame)
-        save_image_bgr(crop_path, crop)
-        save_image_bgr(annotated_path, annotated_frame)
-        
-        # Get detection info
-        detection_phrase = phrases[0] if len(phrases) > 0 else "box"
-        confidence = float(logits[0]) if len(logits) > 0 else 0.0
-        
-        current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        
-        result = {
-            "id": qr_id,
-            "full_image_path": frame_path,
-            "crop_path": crop_path,
-            "annotated_path": annotated_path,
-            "defect_label": defect_label,
-            "time": current_time,
-            "frame_number": frame_number,
-            "session_id": session_id,
-            "detection_phrase": detection_phrase,
-            "confidence": confidence,
-            "defect_confidence": defect_confidence
-        }
-        
-        return result
-        
-    except Exception as e:
-        print(f"Error processing frame {frame_number}: {e}")
-        return None
+    out.release()
+    
+    total_time = time.time() - start_time
+    total_min, total_sec = divmod(int(total_time), 60)
+    
+    # Final progress line
+    print(f"\r[{'█' * 50}] 100.0% | "
+          f"Frame {total_frames}/{total_frames} | "
+          f"Total {total_min:02d}:{total_sec:02d} | "
+          f"Detections: {len(results)}")
+    print(f"✅ Video processing completed successfully!")
+    
+    return output_video_path, results
 
 def save_results_to_csv(results: List[Dict[str, Any]]):
-    """Save results to CSV file with specified columns"""
-    # Prepare data for CSV with exact column structure requested
+    """Save results to CSV file"""
     csv_data = []
     for result in results:
         csv_data.append({
+            'session_id': result['session_id'],
             'id': result['id'],
-            'full_image_path': result['full_image_path'],
-            'crop_path': result['crop_path'],
-            'annotated_path': result['annotated_path'],
             'defect_label': result['defect_label'],
             'time': result['time']
         })
     
     df = pd.DataFrame(csv_data)
     
-    # Check if CSV exists and append, otherwise create new
     if os.path.exists(CSV_PATH):
         try:
             existing_df = pd.read_csv(CSV_PATH)
@@ -600,27 +463,16 @@ def save_results_to_csv(results: List[Dict[str, Any]]):
         except Exception as e:
             print(f"Error reading existing CSV: {e}, creating new file")
     
-    # Save to CSV with exact column order
-    df = df[['id', 'full_image_path', 'crop_path', 'annotated_path', 'defect_label', 'time']]
+    df = df[['session_id', 'id', 'defect_label', 'time']]
     df.to_csv(CSV_PATH, index=False)
-    print(f"Results saved to {CSV_PATH}")
 
 @app.post("/process-video/")
-async def process_video(file: UploadFile = File(...), frame_skip: int = 30):
-    """
-    Process video file for box detection and defect classification
-    Args:
-        file: Video file upload
-        frame_skip: Process every Nth frame (default 30)
-    """
+async def process_video(file: UploadFile = File(...)):
+    """Process video file and return annotated video"""
     
     if not file.filename:
-        return JSONResponse(
-            content={"error": "No file uploaded"}, 
-            status_code=400
-        )
+        return JSONResponse(content={"error": "No file uploaded"}, status_code=400)
     
-    # Check video file extensions
     video_extensions = {'.mp4', '.avi', '.mov', '.mkv', '.wmv', '.flv', '.webm', '.m4v'}
     file_ext = os.path.splitext(file.filename.lower())[1]
     
@@ -632,341 +484,141 @@ async def process_video(file: UploadFile = File(...), frame_skip: int = 30):
     if file_ext not in video_extensions and file.content_type not in video_mime_types:
         return JSONResponse(
             content={
-                "error": f"Unsupported video type. Extension: {file_ext}, MIME: {file.content_type}. "
-                        f"Supported extensions: {', '.join(video_extensions)}"
+                "error": f"Unsupported video type. Extension: {file_ext}, MIME: {file.content_type}"
             }, 
             status_code=400
         )
     
-    # Create temporary file for video
     temp_video_path = None
     try:
-        # Read video file
         video_contents = await file.read()
         
         if len(video_contents) == 0:
-            return JSONResponse(
-                content={"error": "Empty video file uploaded"}, 
-                status_code=400
-            )
+            return JSONResponse(content={"error": "Empty video file uploaded"}, status_code=400)
         
-        # Check file size (adjust as needed)
-        max_file_size = 100 * 1024 * 1024  # 100MB
+        max_file_size = 200 * 1024 * 1024  # 200MB
         if len(video_contents) > max_file_size:
-            return JSONResponse(
-                content={"error": f"Video file too large. Max size: {max_file_size // (1024*1024)}MB"}, 
-                status_code=400
-            )
+            return JSONResponse(content={"error": "Video file too large. Max size: 200MB"}, status_code=400)
         
-        print(f"Processing video: {file.filename} ({len(video_contents)} bytes)")
-        
-        # Create temporary video file
         with tempfile.NamedTemporaryFile(suffix=file_ext, delete=False) as tmp_file:
             temp_video_path = tmp_file.name
             tmp_file.write(video_contents)
         
-        print(f"Saved video to temporary file: {temp_video_path}")
-        
-        # Extract frames from video
-        print("Extracting frames from video...")
-        frames = extract_frames_from_video(temp_video_path, frame_skip=frame_skip)
-        
-        if len(frames) == 0:
-            return JSONResponse(
-                content={
-                    "message": "No frames could be extracted from video",
-                    "frames_processed": 0,
-                    "results": []
-                }
-            )
-        
-        # Process frames
         session_id = str(uuid.uuid4())[:8]
-        results = []
-        frames_with_detections = 0
-        frames_skipped = 0
+        processing_start_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         
-        print(f"Processing {len(frames)} frames...")
+        # Process video directly
+        annotated_video_path, results = process_video_direct(temp_video_path, session_id)
         
-        for i, (frame, frame_number) in enumerate(frames):
-            print(f"Processing frame {i+1}/{len(frames)} (frame #{frame_number})...")
-            
-            result = process_video_frame(frame, frame_number, session_id)
-            
-            if result is not None:
-                results.append(result)
-                frames_with_detections += 1
-                print(f"  ✓ Detection found: {result['detection_phrase']} -> {result['defect_label']} (QR: {result['id']})")
-            else:
-                frames_skipped += 1
-                print(f"  - No detection, skipping frame")
-        
-        # Save results to CSV
+        # Save results to CSV only if there are valid QR detections
         if results:
             save_results_to_csv(results)
         
-        # Create annotated video if we have detections
-        annotated_video_path = None
-        if results:
-            try:
-                print("Creating annotated video...")
-                annotated_video_path = create_annotated_video(
-                    frames_results=results,
-                    original_video_path=temp_video_path,
-                    session_id=session_id,
-                    fps=30  # Output FPS
-                )
-                print(f"Annotated video created: {annotated_video_path}")
-            except Exception as e:
-                print(f"Error creating annotated video: {e}")
-                annotated_video_path = None
+        processing_end_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         
-        # Create video processing summary
-        processing_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        
-        response_data = {
-            "message": f"Successfully processed video with {frames_with_detections} detections",
-            "video_filename": file.filename,
-            "session_id": session_id,
-            "timestamp": processing_time,
-            "total_frames_extracted": len(frames),
-            "frames_with_detections": frames_with_detections,
-            "frames_skipped": frames_skipped,
-            "frame_skip_interval": frame_skip,
-            "annotated_video_path": annotated_video_path,  # NEW: Path to annotated video
-            "results": results
-        }
-        
-        return JSONResponse(content=response_data)
+        # Return video with metadata in body
+        return JSONResponse(content={
+            "video_url": f"/download-video/{session_id}",
+            "x_session_id": session_id,
+            "x_processing_time": processing_end_time,
+            "x_total_detections": len(results)
+        })
         
     except Exception as e:
-        print(f"Video processing error: {e}")
-        import traceback
-        traceback.print_exc()
-        
-        return JSONResponse(
-            content={"error": f"Video processing failed: {str(e)}"}, 
-            status_code=500
-        )
+        return JSONResponse(content={"error": f"Video processing failed: {str(e)}"}, status_code=500)
         
     finally:
-        # Clean up temporary video file
         if temp_video_path and os.path.exists(temp_video_path):
             try:
                 os.unlink(temp_video_path)
-                print(f"Cleaned up temporary video file: {temp_video_path}")
-            except Exception as e:
-                print(f"Warning: Could not delete temp video file: {e}")
-
+            except Exception:
+                pass
 
 @app.get("/download-video/{session_id}")
 async def download_video(session_id: str):
+    """Download the processed video"""
     try:
+        # Verify session_id format (should be 8 character UUID)
+        if len(session_id) != 8:
+            return JSONResponse(content={"error": "Invalid session ID format"}, status_code=400)
+        
         video_path = os.path.join(VIDEO_RESULTS_FOLDER, f"{session_id}_annotated_video.mp4")
+        
         if not os.path.exists(video_path):
-            return JSONResponse(
-                content={"error": "Video not found"},
-                status_code=404
-            )
+            print(f"Video not found at: {video_path}")
+            
+            # Check if there are any videos in the folder for debugging
+            if os.path.exists(VIDEO_RESULTS_FOLDER):
+                existing_files = os.listdir(VIDEO_RESULTS_FOLDER)
+                print(f"Available files in {VIDEO_RESULTS_FOLDER}: {existing_files}")
+            
+            return JSONResponse(content={"error": "Video not found"}, status_code=404)
 
+        print(f"Serving video: {video_path}")
         return FileResponse(
             video_path,
             media_type="video/mp4",
-            filename=f"{session_id}.mp4"
+            filename=f"{session_id}_annotated_video.mp4"
         )
     except Exception as e:
-        return JSONResponse(
-            content={"error": f"Failed to serve video: {str(e)}"},
-            status_code=500
-        )
+        print(f"Error serving video: {e}")
+        return JSONResponse(content={"error": f"Failed to serve video: {str(e)}"}, status_code=500)
 
-@app.post("/detect-and-classify/")
-async def detect_and_classify(file: UploadFile = File(...)):
-    """Main endpoint for box detection and defect classification"""
-    
-    if not file.filename:
-        return JSONResponse(
-            content={"error": "No file uploaded"}, 
-            status_code=400
-        )
-    
-    # More comprehensive file type checking
-    allowed_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif', '.webp', '.jfif'}
-    file_ext = os.path.splitext(file.filename.lower())[1]
-    
-    # Also check MIME type
-    allowed_mime_types = {
-        'image/jpeg', 'image/jpg', 'image/png', 'image/bmp', 
-        'image/tiff', 'image/webp', 'image/x-ms-bmp'
-    }
-    
-    if file_ext not in allowed_extensions and file.content_type not in allowed_mime_types:
-        return JSONResponse(
-            content={
-                "error": f"Unsupported file type. Extension: {file_ext}, MIME: {file.content_type}. "
-                        f"Supported extensions: {', '.join(allowed_extensions)}"
-            }, 
-            status_code=400
-        )
-    
+@app.get("/session-details/{session_id}")
+async def get_session_details(session_id: str):
+    """Get complete session details with counts and defective QR IDs with timestamps"""
     try:
-        # Read and preprocess image
-        file_contents = await file.read()
+        # Verify session_id format
+        if len(session_id) != 8:
+            return JSONResponse(content={"error": "Invalid session ID format"}, status_code=400)
         
-        if len(file_contents) == 0:
-            return JSONResponse(
-                content={"error": "Empty file uploaded"}, 
-                status_code=400
-            )
+        if not os.path.exists(CSV_PATH):
+            print(f"CSV file not found: {CSV_PATH}")
+            return JSONResponse(content={"error": "No data found"}, status_code=404)
         
-        # Additional file size check (optional, adjust as needed)
-        max_file_size = 20 * 1024 * 1024  # 20MB
-        if len(file_contents) > max_file_size:
-            return JSONResponse(
-                content={"error": f"File too large. Max size: {max_file_size // (1024*1024)}MB"}, 
-                status_code=400
-            )
+        df = pd.read_csv(CSV_PATH)
+        print(f"Loaded CSV with {len(df)} total records")
         
-        print(f"Processing file: {file.filename} ({len(file_contents)} bytes)")
+        # Debug: Print unique session IDs in CSV
+        unique_sessions = df['session_id'].unique()
+        print(f"Available session IDs in CSV: {unique_sessions}")
         
-        image = preprocess_image(file_contents)
-        print(f"Processing image with shape: {image.shape}")
+        session_data = df[df['session_id'] == session_id]
+        print(f"Found {len(session_data)} records for session_id: {session_id}")
         
-        # Detect boxes with single label per object
-        print("Starting box detection...")
-        boxes, logits, phrases = detect_boxes(image)
-        print("Box detection completed")
+        if len(session_data) == 0:
+            return JSONResponse(content={
+                "error": f"Session not found: {session_id}",
+                "available_sessions": unique_sessions.tolist()
+            }, status_code=404)
         
-        if len(boxes) == 0:
-            print("No boxes detected")
-            return JSONResponse(
-                content={
-                    "message": "No boxes detected in image",
-                    "boxes_found": 0,
-                    "results": []
-                }
-            )
+        defective_count = len(session_data[session_data['defect_label'] == 'defective'])
+        non_defective_count = len(session_data[session_data['defect_label'] == 'not defective'])
+        total_products = len(session_data)
         
-        print(f"Detected {len(boxes)} box (highest confidence)")
+        # Get defective products with timestamps
+        defective_data = session_data[session_data['defect_label'] == 'defective']
+        defective_qr_details = []
         
-        # Extract crops first to get defect classification
-        print("Extracting crop...")
-        try:
-            crops = crop_boxes_from_image(image, boxes)
-            print(f"Extracted {len(crops)} crop")
-        except Exception as e:
-            print(f"Error extracting crop: {e}")
-            import traceback
-            traceback.print_exc()
-            raise
+        for _, row in defective_data.iterrows():
+            defective_qr_details.append({
+                "id": row['id'],
+                "detected_at": row['time']
+            })
         
-        if len(crops) == 0:
-            return JSONResponse(
-                content={
-                    "message": "No valid crop extracted",
-                    "boxes_found": len(boxes),
-                    "results": []
-                }
-            )
+        print(f"Session {session_id} - Total: {total_products}, Defective: {defective_count}, OK: {non_defective_count}")
         
-        # Classify defect for the crop
-        crop = crops[0]  # We only have one crop now
-        defect_label, defect_confidence = classify_defect(crop)
-        
-        # Create annotated image with custom annotation including defect results
-        print("Creating annotated image...")
-        try:
-            annotated_image = custom_annotate(
-                image_source=image, 
-                boxes=boxes, 
-                logits=logits, 
-                phrases=phrases,
-                defect_results=[(defect_label, defect_confidence)]
-            )
-            print("Annotated image created successfully")
-        except Exception as e:
-            print(f"Error creating annotated image: {e}")
-            import traceback
-            traceback.print_exc()
-            raise
-        
-        # Process the single crop
-        results = []
-        session_id = str(uuid.uuid4())[:8]
-        current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        
-        # Since we only have one crop now
-        i = 0
-        
-        try:
-            # Read QR code (or generate random if not found)
-            qr_id = read_qr_code(crop)
-            
-            # Generate file paths
-            full_image_path = os.path.join(FULL_IMAGES_FOLDER, f"{session_id}_{i}_full.jpg")
-            crop_path = os.path.join(CROPS_FOLDER, f"{session_id}_{i}_crop.jpg")
-            annotated_path = os.path.join(ANNOTATED_FOLDER, f"{session_id}_{i}_annotated.jpg")
-            
-            # Save images
-            save_image_bgr(full_image_path, image)
-            save_image_bgr(crop_path, crop)
-            save_image_bgr(annotated_path, annotated_image)
-            
-            # Get the phrase (label) for this detection
-            detection_phrase = phrases[i] if i < len(phrases) else "box"
-            
-            # Store result with all required CSV columns
-            result = {
-                "id": qr_id,
-                "full_image_path": full_image_path,
-                "crop_path": crop_path,
-                "annotated_path": annotated_path,
-                "defect_label": defect_label,
-                "time": current_time,
-                "box_index": i,
-                "session_id": session_id,
-                "detection_phrase": detection_phrase,
-                "confidence": float(logits[i]) if i < len(logits) else 0.0,
-                "defect_confidence": defect_confidence
-            }
-            
-            results.append(result)
-            print(f"Processed highest confidence box: {detection_phrase} -> {defect_label} (Defect Conf: {defect_confidence:.3f}) (QR: {qr_id}) [Detection Conf: {result['confidence']:.3f}]")
-            
-        except Exception as e:
-            print(f"Error processing crop: {e}")
-        
-        # Save to CSV
-        if results:
-            save_results_to_csv(results)
-        
-        response_data = {
-            "message": f"Successfully processed the highest confidence box",
-            "boxes_found": len(boxes),
-            "crops_processed": len(results),
+        return JSONResponse(content={
             "session_id": session_id,
-            "timestamp": current_time,
-            "highest_confidence": results[0]["confidence"] if results else 0.0,
-            "defect_confidence": results[0]["defect_confidence"] if results else 0.0,
-            "results": results
-        }
+            "total_products": total_products,
+            "defective_count": defective_count,
+            "non_defective_count": non_defective_count,
+            "defective_products": defective_qr_details
+        })
         
-        return JSONResponse(content=response_data)
-        
-    except ValueError as e:
-        return JSONResponse(
-            content={"error": f"Invalid image: {str(e)}"}, 
-            status_code=400
-        )
     except Exception as e:
-        print(f"Processing error: {e}")
-        import traceback
-        traceback.print_exc()
-        
-        return JSONResponse(
-            content={"error": f"Processing failed: {str(e)}"}, 
-            status_code=500
-        )
+        print(f"Error retrieving session details: {e}")
+        return JSONResponse(content={"error": f"Error retrieving session details: {str(e)}"}, status_code=500)
 
 @app.get("/health")
 async def health_check():
@@ -979,115 +631,6 @@ async def health_check():
             "defect_model": defect_model is not None
         }
     }
-
-@app.get("/results/")
-async def get_results():
-    """Get all detection results from CSV"""
-    try:
-        if os.path.exists(CSV_PATH):
-            df = pd.read_csv(CSV_PATH)
-            return JSONResponse(content={
-                "total_records": len(df),
-                "results": df.to_dict('records')
-            })
-        else:
-            return JSONResponse(content={
-                "message": "No results found",
-                "total_records": 0,
-                "results": []
-            })
-    except Exception as e:
-        return JSONResponse(
-            content={"error": f"Error reading results: {str(e)}"}, 
-            status_code=500
-        )
-
-@app.post("/debug-image/")
-async def debug_image(file: UploadFile = File(...)):
-    """Debug endpoint to analyze image loading issues"""
-    if not file.filename:
-        return JSONResponse(content={"error": "No file uploaded"}, status_code=400)
-    
-    try:
-        file_contents = await file.read()
-        file_size = len(file_contents)
-        file_ext = os.path.splitext(file.filename.lower())[1]
-        
-        debug_info = {
-            "filename": file.filename,
-            "file_extension": file_ext,
-            "content_type": file.content_type,
-            "file_size_bytes": file_size,
-            "file_size_mb": round(file_size / (1024 * 1024), 2),
-            "first_bytes": file_contents[:20].hex() if file_size >= 20 else file_contents.hex()
-        }
-        
-        # Test different loading methods
-        loading_results = {}
-        
-        # Test PIL
-        try:
-            image_stream = io.BytesIO(file_contents)
-            img = Image.open(image_stream)
-            loading_results["PIL_basic"] = {
-                "success": True,
-                "mode": img.mode,
-                "size": img.size,
-                "format": img.format
-            }
-        except Exception as e:
-            loading_results["PIL_basic"] = {
-                "success": False,
-                "error": str(e)
-            }
-        
-        # Test OpenCV
-        try:
-            nparr = np.frombuffer(file_contents, np.uint8)
-            img_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-            if img_bgr is not None:
-                loading_results["OpenCV"] = {
-                    "success": True,
-                    "shape": img_bgr.shape,
-                    "dtype": str(img_bgr.dtype)
-                }
-            else:
-                loading_results["OpenCV"] = {
-                    "success": False,
-                    "error": "cv2.imdecode returned None"
-                }
-        except Exception as e:
-            loading_results["OpenCV"] = {
-                "success": False,
-                "error": str(e)
-            }
-        
-        # Test our preprocessing function
-        try:
-            img_array = preprocess_image(file_contents)
-            loading_results["preprocess_function"] = {
-                "success": True,
-                "shape": img_array.shape,
-                "dtype": str(img_array.dtype),
-                "min_val": float(img_array.min()),
-                "max_val": float(img_array.max())
-            }
-        except Exception as e:
-            loading_results["preprocess_function"] = {
-                "success": False,
-                "error": str(e)
-            }
-        
-        return JSONResponse(content={
-            "debug_info": debug_info,
-            "loading_results": loading_results
-        })
-        
-    except Exception as e:
-        return JSONResponse(
-            content={"error": f"Debug failed: {str(e)}"}, 
-            status_code=500
-        )
 
 if __name__ == "__main__":
     uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=False)
