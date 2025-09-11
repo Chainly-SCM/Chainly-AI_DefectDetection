@@ -1,0 +1,21 @@
+name: Restart Azure VM on Push
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  restart-vm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Restart VM
+        run: |
+          az vm restart --resource-group Final-Deployment --name cvmodel
