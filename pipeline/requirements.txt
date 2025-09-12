@@ -9,3 +9,4 @@ uvicorn==0.35.0
 torch==2.5.1
 torchvision==0.20.1
 torchaudio==2.5.1
+websockets==15.0.1
