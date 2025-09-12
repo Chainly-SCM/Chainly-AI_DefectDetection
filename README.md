@@ -81,4 +81,4 @@ Contributions are welcome! Please open issues or submit pull requests for improv
 
 ## Contact
 
-For questions or support, please contact the project maintainer.
+For questions or support, please contact the project maintainer
