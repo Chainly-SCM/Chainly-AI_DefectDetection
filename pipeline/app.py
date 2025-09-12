@@ -11,6 +11,8 @@ import tempfile
 import time
 import json
 import base64
+import shutil
+import glob
 from collections import Counter, defaultdict
 from fastapi import FastAPI, UploadFile, File, BackgroundTasks, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, FileResponse, HTMLResponse
@@ -74,6 +76,25 @@ class ConnectionManager:
                 pass
 
 manager = ConnectionManager()
+
+def clean_old_videos():
+    """Clean all old videos from video_results folder"""
+    try:
+        # Get all files in the video results folder
+        video_files = glob.glob(os.path.join(VIDEO_RESULTS_FOLDER, "*"))
+        
+        for file_path in video_files:
+            try:
+                if os.path.isfile(file_path):
+                    os.unlink(file_path)
+                    print(f"Deleted old video file: {os.path.basename(file_path)}")
+            except Exception as e:
+                print(f"Error deleting {file_path}: {e}")
+        
+        print(f"Video cleanup completed. Cleared {len(video_files)} files from {VIDEO_RESULTS_FOLDER}")
+        
+    except Exception as e:
+        print(f"Error during video cleanup: {e}")
 
 def load_defect_detection_model():
     """Load defect detection model using YOLO"""
@@ -289,23 +310,18 @@ def track_code_detection_history(session_id: str, code_id: str, defect_label: st
     })
     session_qr_history[session_id][code_id]['last_frame'] = frame_number
 
-def get_final_code_decision(session_id: str, code_id: str, min_frames_to_ignore: int = 3) -> str:
+def get_final_code_decision(session_id: str, code_id: str) -> str:
     """
-    Get final decision for Code ID using Mode strategy with initial frames ignored
-    Returns the most frequent label after ignoring first N detections
+    Get final decision for Code ID using Mode strategy (without skipping frames)
+    Returns the most frequent label from all detections
     """
     if session_id not in session_qr_history or code_id not in session_qr_history[session_id]:
         return "unknown"
     
     detections = session_qr_history[session_id][code_id]['detections']
     
-    # If we have fewer detections than minimum, use all
-    if len(detections) <= min_frames_to_ignore:
-        labels = [d['label'] for d in detections]
-    else:
-        # Ignore first N detections (partial box entry)
-        stable_detections = detections[min_frames_to_ignore:]
-        labels = [d['label'] for d in stable_detections]
+    # استخدم كل الفريمات بدون تجاهل
+    labels = [d['label'] for d in detections]
     
     if not labels:
         return "unknown"
@@ -327,8 +343,92 @@ def should_save_code_detection_final(session_id: str, code_id: str) -> bool:
     
     return False
 
+def save_realtime_video(annotated_frames: List[np.ndarray], session_id: str, fps: int = 30) -> str:
+    """Save real-time annotated frames as video file"""
+    
+    if not annotated_frames:
+        raise ValueError("No frames to save")
+    
+    # Clean old videos before saving new one
+    clean_old_videos()
+    
+    # Get frame dimensions from first frame
+    height, width = annotated_frames[0].shape[:2]
+    
+    # Setup output video path
+    output_video_path = os.path.join(VIDEO_RESULTS_FOLDER, f"{session_id}_realtime_annotated.mp4")
+    
+    # Try different codec options
+    codec_options = [
+        ('mp4v', '.mp4'),  # MPEG-4 Part 2
+        ('XVID', '.avi'),  # Xvid codec
+        ('MJPG', '.avi'),  # Motion JPEG
+        ('H264', '.mp4'),  # H.264 (if available)
+    ]
+    
+    out = None
+    final_output_path = None
+    
+    for codec, extension in codec_options:
+        try:
+            fourcc = cv2.VideoWriter_fourcc(*codec)
+            test_output_path = os.path.join(VIDEO_RESULTS_FOLDER, f"{session_id}_realtime_annotated{extension}")
+            
+            # Test if codec works
+            test_out = cv2.VideoWriter(test_output_path, fourcc, fps, (width, height))
+            
+            if test_out.isOpened():
+                print(f"Successfully initialized VideoWriter with codec: {codec}")
+                out = test_out
+                final_output_path = test_output_path
+                break
+            else:
+                test_out.release()
+                # Clean up failed file if it was created
+                if os.path.exists(test_output_path):
+                    try:
+                        os.unlink(test_output_path)
+                    except:
+                        pass
+                        
+        except Exception as e:
+            print(f"Failed to initialize codec {codec}: {e}")
+            continue
+    
+    if out is None or not out.isOpened():
+        raise RuntimeError("Could not initialize video writer with any available codec")
+    
+    try:
+        # Write all frames
+        for frame in annotated_frames:
+            # Ensure frame dimensions match
+            if frame.shape[1] != width or frame.shape[0] != height:
+                frame = cv2.resize(frame, (width, height))
+            
+            success = out.write(frame)
+            if not success:
+                print(f"Warning: Failed to write frame")
+        
+        print(f"Successfully saved {len(annotated_frames)} frames to {final_output_path}")
+        
+    except Exception as e:
+        print(f"Error writing frames: {e}")
+        raise
+    finally:
+        if out:
+            out.release()
+    
+    # Verify output file was created and has size > 0
+    if not os.path.exists(final_output_path) or os.path.getsize(final_output_path) == 0:
+        raise RuntimeError("Output video file was not created properly")
+    
+    return final_output_path
+
 def process_defect_first_pipeline(video_path: str, session_id: str) -> Tuple[str, List[Dict[str, Any]]]:
     """Process video with defect-first pipeline: defect detection -> QR check -> save if QR exists"""
+    
+    # Clean old videos before starting new processing
+    clean_old_videos()
     
     # Update processing status
     processing_status[session_id] = {
@@ -352,16 +452,75 @@ def process_defect_first_pipeline(video_path: str, session_id: str) -> Tuple[str
     
     print(f"Video: {width}x{height}, {fps} FPS, {total_frames} frames")
     
-    # Setup output video
-    output_video_path = os.path.join(VIDEO_RESULTS_FOLDER, f"{session_id}_defect_annotated.mp4")
-    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    out = cv2.VideoWriter(output_video_path, fourcc, fps, (width, height))
-    
-    if not out.isOpened():
+    # Validate video properties
+    if fps <= 0 or total_frames <= 0 or width <= 0 or height <= 0:
         cap.release()
         processing_status[session_id]["status"] = "failed"
-        processing_status[session_id]["error"] = "Could not open video writer"
-        raise RuntimeError("Could not open video writer")
+        processing_status[session_id]["error"] = f"Invalid video properties: {width}x{height}, {fps} FPS, {total_frames} frames"
+        raise ValueError(f"Invalid video properties: {width}x{height}, {fps} FPS, {total_frames} frames")
+    
+    # Ensure output directory exists
+    os.makedirs(VIDEO_RESULTS_FOLDER, exist_ok=True)
+    
+    # Setup output video with better codec selection
+    output_video_path = os.path.join(VIDEO_RESULTS_FOLDER, f"{session_id}_defect_annotated.mp4")
+    
+    # Try different codec options in order of preference
+    codec_options = [
+        ('mp4v', '.mp4'),  # MPEG-4 Part 2
+        ('XVID', '.avi'),  # Xvid codec
+        ('MJPG', '.avi'),  # Motion JPEG
+        ('H264', '.mp4'),  # H.264 (if available)
+    ]
+    
+    out = None
+    final_output_path = None
+    
+    for codec, extension in codec_options:
+        try:
+            fourcc = cv2.VideoWriter_fourcc(*codec)
+            test_output_path = os.path.join(VIDEO_RESULTS_FOLDER, f"{session_id}_defect_annotated{extension}")
+            
+            # Test if codec works
+            test_out = cv2.VideoWriter(test_output_path, fourcc, fps, (width, height))
+            
+            if test_out.isOpened():
+                print(f"Successfully initialized VideoWriter with codec: {codec}")
+                out = test_out
+                final_output_path = test_output_path
+                break
+            else:
+                test_out.release()
+                # Clean up failed file if it was created
+                if os.path.exists(test_output_path):
+                    try:
+                        os.unlink(test_output_path)
+                    except:
+                        pass
+                        
+        except Exception as e:
+            print(f"Failed to initialize codec {codec}: {e}")
+            continue
+    
+    if out is None or not out.isOpened():
+        cap.release()
+        processing_status[session_id]["status"] = "failed"
+        processing_status[session_id]["error"] = "Could not initialize video writer with any available codec"
+        
+        # Additional debugging information
+        import platform
+        system_info = {
+            "platform": platform.system(),
+            "opencv_version": cv2.__version__,
+            "video_path_exists": os.path.exists(video_path),
+            "output_folder_exists": os.path.exists(VIDEO_RESULTS_FOLDER),
+            "output_folder_writable": os.access(VIDEO_RESULTS_FOLDER, os.W_OK)
+        }
+        
+        processing_status[session_id]["debug_info"] = system_info
+        print(f"Debug info: {system_info}")
+        
+        raise RuntimeError("Could not initialize video writer with any available codec")
     
     # Initialize tracking
     session_qr_tracker[session_id] = set()
@@ -375,88 +534,103 @@ def process_defect_first_pipeline(video_path: str, session_id: str) -> Tuple[str
     start_time = time.time()
     last_update_time = start_time
     
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        
-        frame_count += 1
-        current_time = time.time()
-        
-        # Update progress
-        progress = frame_count / total_frames
-        processing_status[session_id]["progress"] = int(progress * 100)
-        
-        # Progress reporting every second
-        if current_time - last_update_time >= 1.0:
-            elapsed = current_time - start_time
-            estimated_total = elapsed / progress if progress > 0 else 0
-            remaining = max(0, estimated_total - elapsed)
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
             
-            print(f"Progress: {progress*100:.1f}% | "
-                  f"Frame {frame_count}/{total_frames} | "
-                  f"Total Detections: {total_detections} | "
-                  f"QR Found: {total_qr_found}")
+            frame_count += 1
+            current_time = time.time()
             
-            last_update_time = current_time
-        
-        # Start with the original frame
-        annotated_frame = frame.copy()
-        
-        # Stage 1: Defect Detection on entire frame
-        detections = detect_defects_in_frame(frame, confidence_threshold=0.25)
-        total_detections += len(detections)
-        
-        if detections:
-            print(f"Frame {frame_count}: Found {len(detections)} defect detections")
+            # Update progress
+            progress = frame_count / total_frames
+            processing_status[session_id]["progress"] = int(progress * 100)
             
-            # Process each defect detection
-            for i, detection in enumerate(detections):
-                detection_coords = detection['coordinates']
-                defect_label = detection['defect_label']
-                confidence = detection['confidence']
+            # Progress reporting every second
+            if current_time - last_update_time >= 1.0:
+                elapsed = current_time - start_time
+                estimated_total = elapsed / progress if progress > 0 else 0
+                remaining = max(0, estimated_total - elapsed)
                 
-                # Stage 2: Crop the detected area
-                crop = crop_detection_from_frame(frame, detection_coords)
+                print(f"Progress: {progress*100:.1f}% | "
+                      f"Frame {frame_count}/{total_frames} | "
+                      f"Total Detections: {total_detections} | "
+                      f"QR Found: {total_qr_found}")
                 
-                if crop is not None:
-                    # Stage 3: Check for QR code or barcode in the cropped area
-                    code_id = read_qr_or_barcode_from_crop(crop)
+                last_update_time = current_time
+            
+            # Start with the original frame
+            annotated_frame = frame.copy()
+            
+            # Stage 1: Defect Detection on entire frame
+            detections = detect_defects_in_frame(frame, confidence_threshold=0.25)
+            total_detections += len(detections)
+            
+            if detections:
+                # Process each defect detection
+                for i, detection in enumerate(detections):
+                    detection_coords = detection['coordinates']
+                    defect_label = detection['defect_label']
+                    confidence = detection['confidence']
                     
-                    if code_id is not None:
-                        # QR code or barcode found
-                        total_qr_found += 1
+                    # Stage 2: Crop the detected area
+                    crop = crop_detection_from_frame(frame, detection_coords)
+                    
+                    if crop is not None:
+                        # Stage 3: Check for QR code or barcode in the cropped area
+                        code_id = read_qr_or_barcode_from_crop(crop)
                         
-                        # Only track and save if confidence >= 0.7
-                        if confidence >= 0.7:
-                            track_code_detection_history(session_id, code_id, defect_label, frame_count)
-                        
-                        # Annotate frame with code data (only for code detections)
-                        annotated_frame = annotate_frame_with_defect(
-                            annotated_frame, detection, has_code=True, code_id=code_id
-                        )
-                    # No annotation for non-code detections
-                # No annotation for failed crops
-        
-        # Write frame to output video
-        out.write(annotated_frame)
+                        if code_id is not None:
+                            # QR code or barcode found
+                            total_qr_found += 1
+                            
+                            # Only track and save if confidence >= 0.5
+                            if confidence >= 0.5:
+                                track_code_detection_history(session_id, code_id, defect_label, frame_count)
+                            
+                            # Annotate frame with code data (only for code detections)
+                            annotated_frame = annotate_frame_with_defect(
+                                annotated_frame, detection, has_code=True, code_id=code_id
+                            )
+            
+            # Ensure frame dimensions match what VideoWriter expects
+            if annotated_frame.shape[1] != width or annotated_frame.shape[0] != height:
+                annotated_frame = cv2.resize(annotated_frame, (width, height))
+            
+            # Write frame to output video
+            success = out.write(annotated_frame)
+            if not success:
+                print(f"Warning: Failed to write frame {frame_count}")
+                
+    except Exception as e:
+        print(f"Error during frame processing: {e}")
+        raise
+    finally:
+        # Always clean up resources
+        cap.release()
+        if out:
+            out.release()
     
-    cap.release()
-    out.release()
+    # Verify output file was created and has size > 0
+    if not os.path.exists(final_output_path) or os.path.getsize(final_output_path) == 0:
+        processing_status[session_id]["status"] = "failed"
+        processing_status[session_id]["error"] = "Output video file was not created properly"
+        raise RuntimeError("Output video file was not created properly")
     
-    # Process final results using Mode strategy (only for confidence >= 0.7)
+    # Process final results using Mode strategy (only for confidence >= 0.5)
     results = []
     processing_status[session_id]["current_stage"] = "finalizing_results"
     
     for code_id in session_qr_history[session_id]:
-        final_label = get_final_code_decision(session_id, code_id, min_frames_to_ignore=3)
+        final_label = get_final_code_decision(session_id, code_id)
         
         if should_save_code_detection_final(session_id, code_id):
             detection_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             
             result = {
                 "session_id": session_id,
-                "qr_id": code_id,  # Keep as qr_id for CSV compatibility
+                "qr_id": code_id,
                 "defect_label": final_label,
                 "time": detection_time
             }
@@ -469,7 +643,8 @@ def process_defect_first_pipeline(video_path: str, session_id: str) -> Tuple[str
     print(f"Total processing time: {total_min:02d}:{total_sec:02d}")
     print(f"Total defect detections: {total_detections}")
     print(f"Total codes found: {total_qr_found}")
-    print(f"Unique codes with final decisions (conf >= 0.7): {len(results)}")
+    print(f"Unique codes with final decisions (conf >= 0.5): {len(results)}")
+    print(f"Output video saved to: {final_output_path}")
     
     # Update processing status
     processing_status[session_id]["status"] = "completed"
@@ -478,10 +653,13 @@ def process_defect_first_pipeline(video_path: str, session_id: str) -> Tuple[str
     processing_status[session_id]["total_defect_detections"] = total_detections
     processing_status[session_id]["total_qr_found"] = total_qr_found
     processing_status[session_id]["unique_qr_saved"] = len(results)
+    processing_status[session_id]["output_video_path"] = final_output_path
     
-    return output_video_path, results
+    return final_output_path, results
+
 
 def generate_unique_session_id():
+    """Generate unique session ID"""
     if os.path.exists(CSV_PATH):
         try:
             df = pd.read_csv(CSV_PATH)
@@ -495,9 +673,8 @@ def generate_unique_session_id():
         if new_id not in existing_ids:
             return new_id
 
-
 def save_defect_results_to_csv(results: List[Dict[str, Any]]):
-    """Save defect detection results with simplified CSV format"""
+    """Save defect detection results to CSV"""
     if not results:
         print("No results to save to CSV")
         return
@@ -527,7 +704,6 @@ def save_defect_results_to_csv(results: List[Dict[str, Any]]):
     df.to_csv(CSV_PATH, index=False)
     print(f"Saved {len(csv_data)} unique code records to {CSV_PATH}")
 
-# Real-time processing function for WebSocket
 async def process_frame_realtime(frame: np.ndarray, session_id: str, frame_number: int) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Process single frame for real-time WebSocket detection with annotations"""
     
@@ -569,16 +745,14 @@ async def process_frame_realtime(frame: np.ndarray, session_id: str, frame_numbe
                         'detection_number': i + 1
                     })
                     
-                    # Only track if confidence >= 0.7
-                    if confidence >= 0.7:
+                    # Only track if confidence >= 0.5
+                    if confidence >= 0.5:
                         track_code_detection_history(session_id, code_id, defect_label, frame_number)
                     
                     # Annotate frame with code data (only for code detections)
                     annotated_frame = annotate_frame_with_defect(
                         annotated_frame, detection, has_code=True, code_id=code_id
                     )
-                # No annotation for non-code detections
-            # No annotation for failed crops
     
     return annotated_frame, realtime_results
 
@@ -588,7 +762,7 @@ def background_defect_processing(video_path: str, session_id: str):
         # Process video with defect-first pipeline
         annotated_video_path, results = process_defect_first_pipeline(video_path, session_id)
         
-        # Save results to CSV (only contains code detections with confidence >= 0.7)
+        # Save results to CSV
         if results:
             save_defect_results_to_csv(results)
         else:
@@ -608,17 +782,22 @@ def background_defect_processing(video_path: str, session_id: str):
             except Exception:
                 pass
 
-
 @app.websocket("/ws/realtime/{session_id}")
 async def websocket_realtime_detection(websocket: WebSocket, session_id: str):
-    """WebSocket endpoint for real-time defect detection with bounding boxes"""
-    session_id = generate_unique_session_id()
+    """WebSocket endpoint for real-time defect detection"""
+    
     await manager.connect(websocket, session_id)
+    
+    # Clean old videos before starting new real-time session
+    clean_old_videos()
     
     # Initialize session tracking
     session_qr_tracker[session_id] = set()
     session_qr_history[session_id] = {}
     frame_count = 0
+    
+    # List to store annotated frames for video saving
+    annotated_frames = []
     
     try:
         await websocket.send_text(json.dumps({
@@ -635,7 +814,6 @@ async def websocket_realtime_detection(websocket: WebSocket, session_id: str):
             if message['type'] == 'frame':
                 frame_count += 1
                 
-                # Decode base64 image
                 try:
                     image_data = base64.b64decode(message['frame'])
                     nparr = np.frombuffer(image_data, np.uint8)
@@ -648,14 +826,17 @@ async def websocket_realtime_detection(websocket: WebSocket, session_id: str):
                         }))
                         continue
                     
-                    # Process frame for real-time detection with annotations
+                    # Process frame for real-time detection
                     annotated_frame, results = await process_frame_realtime(frame, session_id, frame_count)
+                    
+                    # Store annotated frame for video saving
+                    annotated_frames.append(annotated_frame.copy())
                     
                     # Encode annotated frame back to base64
                     _, buffer = cv2.imencode('.jpg', annotated_frame)
                     annotated_base64 = base64.b64encode(buffer).decode('utf-8')
                     
-                    # Send results back to client with annotated frame
+                    # Send results back to client
                     await websocket.send_text(json.dumps({
                         'type': 'detection_result',
                         'data': results,
@@ -672,23 +853,53 @@ async def websocket_realtime_detection(websocket: WebSocket, session_id: str):
                 # Client requests to finalize session and get final results
                 final_results = []
                 
+                # Reset tracker to avoid duplicates
+                session_qr_tracker[session_id] = set()
+                
+                # Process all QR codes in history
                 for code_id in session_qr_history[session_id]:
-                    final_label = get_final_code_decision(session_id, code_id, min_frames_to_ignore=3)
+                    # Get final decision using Mode (most frequent label)
+                    final_label = get_final_code_decision(session_id, code_id)
                     
-                    if should_save_code_detection_final(session_id, code_id):
+                    # Check if not already saved
+                    if code_id not in session_qr_tracker[session_id]:
+                        session_qr_tracker[session_id].add(code_id)
+                        
                         detection_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                         
                         result = {
                             "session_id": session_id,
-                            "qr_id": code_id,  # Keep as qr_id for CSV compatibility
+                            "qr_id": code_id,
                             "defect_label": final_label,
                             "time": detection_time
                         }
                         final_results.append(result)
                 
-                # Save final results to CSV (only confidence >= 0.7)
+                # Save final results to CSV
                 if final_results:
                     save_defect_results_to_csv(final_results)
+                    print(f"WebSocket session {session_id}: Saved {len(final_results)} QR results to CSV")
+                else:
+                    print(f"WebSocket session {session_id}: No results to save")
+                
+                # Save annotated frames as video
+                video_path = None
+                if annotated_frames:
+                    try:
+                        video_path = save_realtime_video(annotated_frames, session_id, fps=30)
+                        print(f"Real-time video saved: {video_path}")
+                    except Exception as e:
+                        print(f"Error saving real-time video: {e}")
+                        video_path = None
+                
+                # Debug information
+                print(f"Session {session_id} Summary:")
+                print(f"- Total frames processed: {frame_count}")
+                print(f"- Frames saved to video: {len(annotated_frames)}")
+                print(f"- Total QR codes in history: {len(session_qr_history[session_id])}")
+                print(f"- Final results saved: {len(final_results)}")
+                for result in final_results:
+                    print(f"  * QR: {result['qr_id'][:8]}... -> {result['defect_label']}")
                 
                 # Send final summary to client
                 await websocket.send_text(json.dumps({
@@ -699,7 +910,9 @@ async def websocket_realtime_detection(websocket: WebSocket, session_id: str):
                         'unique_qr_ids': len(final_results),
                         'defective_count': len([r for r in final_results if r['defect_label'] == 'defective']),
                         'non_defective_count': len([r for r in final_results if r['defect_label'] == 'not defective']),
-                        'final_results': final_results
+                        'final_results': final_results,
+                        'video_saved': video_path is not None,
+                        'video_url': f"/download-video/{session_id}" if video_path else None
                     }
                 }))
                 break
@@ -814,22 +1027,35 @@ async def download_video(session_id: str):
         if processing_status[session_id]["status"] != "completed":
             return JSONResponse(content={"error": "Video processing not completed yet"}, status_code=400)
         
-        video_path = os.path.join(VIDEO_RESULTS_FOLDER, f"{session_id}_defect_annotated.mp4")
+        # Check for different possible video file names/extensions
+        possible_files = [
+            f"{session_id}_defect_annotated.mp4",
+            f"{session_id}_defect_annotated.avi",
+            f"{session_id}_realtime_annotated.mp4",
+            f"{session_id}_realtime_annotated.avi"
+        ]
         
-        if not os.path.exists(video_path):
+        video_path = None
+        for filename in possible_files:
+            test_path = os.path.join(VIDEO_RESULTS_FOLDER, filename)
+            if os.path.exists(test_path):
+                video_path = test_path
+                break
+        
+        if not video_path:
             return JSONResponse(content={"error": "Video not found"}, status_code=404)
 
         return FileResponse(
             video_path,
             media_type="video/mp4",
-            filename=f"{session_id}_defect_annotated.mp4"
+            filename=os.path.basename(video_path)
         )
     except Exception as e:
         return JSONResponse(content={"error": f"Failed to serve video: {str(e)}"}, status_code=500)
 
 @app.get("/session-details/{session_id}")
 async def get_session_details(session_id: str):
-    """Get complete session details with QR detection results - Updated Format"""
+    """Get complete session details with QR detection results"""
     try:
         if len(session_id) != 8:
             return JSONResponse(content={"error": "Invalid session ID format"}, status_code=400)
@@ -846,9 +1072,24 @@ async def get_session_details(session_id: str):
         # Calculate counts
         defective_count = len(session_data[session_data['defect_label'] == 'defective'])
         non_defective_count = len(session_data[session_data['defect_label'] == 'not defective'])
-        total_products = len(session_data)  # Total products saved in CSV for this session
+        total_products = len(session_data)
         
-        video_name = f"{session_id}_defect_annotated.mp4"
+        # Find the video file
+        possible_files = [
+            f"{session_id}_defect_annotated.mp4",
+            f"{session_id}_defect_annotated.avi",
+            f"{session_id}_realtime_annotated.mp4",
+            f"{session_id}_realtime_annotated.avi"
+        ]
+        
+        video_name = None
+        for filename in possible_files:
+            if os.path.exists(os.path.join(VIDEO_RESULTS_FOLDER, filename)):
+                video_name = filename
+                break
+        
+        if not video_name:
+            video_name = f"{session_id}_video_not_found"
         
         # Get defective product details only
         defective_products = []
@@ -863,10 +1104,10 @@ async def get_session_details(session_id: str):
         return JSONResponse(content={
             "session_id": session_id,
             "video_name": video_name,
-            "total_products": total_products,  # عدد البروداكتس اللى اتحفظت فى الـ CSV خلال السيشن
-            "defective_count": defective_count,  # عدد الديفكت فى السيشن الواحدة
-            "non_defective_count": non_defective_count,  # عدد اللى مش ديفكت فى السيشن الواحدة
-            "defective_products": defective_products  # معلومات عن الديفكت اللى فى السيشن الواحدة
+            "total_products": total_products,
+            "defective_count": defective_count,
+            "non_defective_count": non_defective_count,
+            "defective_products": defective_products
         })
         
     except Exception as e:
