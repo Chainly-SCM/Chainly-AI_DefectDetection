@@ -1097,8 +1097,8 @@ async def get_session_details(session_id: str):
         
         for _, row in defective_data.iterrows():
             defective_products.append({
-                "qr_id": row['qr_id'],
-                "time": row['time']
+                "id": row['qr_id'],
+                "detected_at": row['time']
             })
         
         return JSONResponse(content={
