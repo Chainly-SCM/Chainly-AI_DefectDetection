@@ -1,31 +1,29 @@
-# DevIgnite-AI Defect Detection System - Dependencies
-# Install with: pip install -r requirements.txt
-
-# Core ML and Computer Vision
-ultralytics==8.3.198
-torch==2.5.1
-torchvision==0.20.1
-torchaudio==2.5.1
-ultralytics-thop==2.0.17
-
-# Computer Vision and Image Processing
-opencv-python==4.12.0.88
-opencv-contrib-python==4.12.0.88
-
-# Data Processing
-numpy==2.2.6
-pandas==2.3.2
-
-# Web API Framework
+###############################
+# Base requirements (common)
+###############################
 fastapi==0.116.1
+numpy==2.2.6
+opencv-contrib-python==4.12.0.88
+opencv-python==4.12.0.88
+pandas==2.3.2
+ultralytics==8.3.198
+ultralytics-thop==2.0.17
 uvicorn==0.35.0
-websockets==15.0.1
 
-# Optional: Barcode/QR Code Detection
-# Uncomment the line below if you need barcode detection
-# pyzbar
 
-# Development Dependencies (Optional)
-# pytest
-# black
-# flake8
+###############################
+# CPU version (PyTorch stack)
+# Uncomment these if running on CPU only
+###############################
+# torch==2.5.1
+# torchvision==0.20.1
+# torchaudio==2.5.1
+
+
+###############################
+# GPU version (CUDA 12.1 stack)
+# Uncomment these if running with NVIDIA GPU + CUDA 12.1
+###############################
+# torch==2.5.1+cu121
+# torchvision==0.20.1+cu121
+# torchaudio==2.5.1+cu121
