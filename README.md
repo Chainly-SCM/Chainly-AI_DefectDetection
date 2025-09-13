@@ -1,4 +1,9 @@
-# Chainly - Defect Detection
+<div>
+  <img src="./assets/DevIgnite.png" width="150" align="left" />
+  <img src="./assets/Victories4.png" width="150" align="right" />
+</div>
+<br>
+<h1 align="center">Chainly - Defect Detection</h1>
 
 A comprehensive AI-powered defect detection system that combines YOLO-based computer vision with QR/Barcode identification for automated quality control in manufacturing and industrial applications. The system provides both training capabilities and a production-ready API for real-time defect detection and product tracking.
 
@@ -182,6 +187,31 @@ Response:
     "output_video_path": "video_results/a1b2c3d4_defect_annotated.mp4"
 }
 ```
+
+## 🛠️ Installation
+
+### Prerequisites
+- Python 3.10+
+
+### Local Installation
+
+1. **Clone the repository**
+   ```bash
+   git clone https://github.com/ieee-victoris-4-0/DevIgnite-AI_DefectDetection.git
+   cd DevIgnite-AI_DemandForeCasting
+   ```
+
+2. **Install dependencies**
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+3. **Run the application**
+   ```bash
+   cd pipeline
+   python app.py
+   ```
+   
 <div>
   <img src="./assets/DevIgnite.png" width="150" align="left" />
   <img src="./assets/Victories4.png" width="150" align="right" />
