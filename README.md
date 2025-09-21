@@ -39,23 +39,38 @@ DevIgnite-AI_DefectDetection/
 │   ├── yolov8n.pt                      # YOLOv8 nano pre-trained weights
 │   └── runs/train/train/               # Training outputs
 │       ├── args.yaml                   # Training configuration
-│       ├── results.csv                 # Training metrics
-│       ├── weights/                    # Model checkpoints
-│       │   ├── best.pt                 # Best performing model
-│       │   ├── last.pt                 # Latest epoch model
-│       │   └── best.onnx               # ONNX export for deployment
-│       └── *.png                       # Training visualizations
+│       ├── results.png                 # Training results visualization
+│       ├── results.xlsx                # Training metrics in Excel format
+│       ├── confusion_matrix.png        # Confusion matrix visualization
+│       ├── confusion_matrix_normalized.png # Normalized confusion matrix
+│       ├── BoxF1_curve.png            # F1 score curve
+│       ├── BoxP_curve.png             # Precision curve
+│       ├── BoxPR_curve.png            # Precision-Recall curve
+│       ├── BoxR_curve.png             # Recall curve
+│       ├── labels.jpg                  # Training labels visualization
+│       ├── train_batch*.jpg            # Training batch visualizations
+│       ├── val_batch*_labels.jpg       # Validation labels
+│       ├── val_batch*_pred.jpg         # Validation predictions
+│       └── weights/                    # Model checkpoints
+│           ├── best.pt                 # Best performing model
+│           ├── last.pt                 # Latest epoch model
+│           └── best.onnx               # ONNX export for deployment
 ├── pipeline/                           # Production Module
-│   ├── app.py                          # FastAPI application (1160 lines)
-│   └── models/
-│       └── defect_dt.pt                # Deployed model weights
-├── assets/                             # assets for styling the readme file
+│   ├── app.py                          # FastAPI application (1158 lines)
+│   ├── WS_TRY.py                       # WebSocket client for real-time testing
+│   ├── requirements.docx               # Production requirements documentation
+│   ├── models/
+│   │   └── defect_dt.pt                # Deployed model weights
+│   └── tests/                          # Test Suite
+│       ├── __pycache__/                # Python cache files
+│       ├── unit_test.py                # Unit tests for core functions
+│       ├── integration_test.py         # Integration tests for API endpoints
+│       ├── locustfile.py               # Load testing with Locust for performance test
+│       └── test_vid.mp4                # Test video file for testing
+├── assets/                             # Assets for styling the readme file
 │   ├── DevIgnite.png                   # Team Logo
 │   ├── Victories4.png                  # Victories 4 Logo
 │   └── CV.gif                          # Cloud Architecture Diagram
-├── .github/workflows/
-│   └── Deployment.yml                  # Azure VM deployment automation
-├── .gitattributes                      # Git LFS configuration for model files
 ├── requirements.txt                    # Project dependencies
 └── README.md                           # This documentation
 ```
