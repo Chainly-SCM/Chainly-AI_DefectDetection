@@ -109,6 +109,62 @@ def load_defect_detection_model():
 # Load model
 defect_detection_model = load_defect_detection_model()
 
+def create_session_placeholder(session_id: str):
+    """Create a placeholder entry for the session in CSV when session starts"""
+    try:
+        placeholder_data = [{
+            'session_id': session_id,
+            'qr_id': None,  # Will be null/empty
+            'defect_label': None,  # Will be null/empty
+            'time': datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        }]
+        
+        df_placeholder = pd.DataFrame(placeholder_data)
+        
+        # Load existing data if CSV exists
+        if os.path.exists(CSV_PATH):
+            try:
+                existing_df = pd.read_csv(CSV_PATH)
+                # Check if session already has a placeholder
+                if not (existing_df['session_id'] == session_id).any():
+                    df_combined = pd.concat([existing_df, df_placeholder], ignore_index=True)
+                else:
+                    df_combined = existing_df
+            except Exception as e:
+                print(f"Error reading existing CSV for placeholder: {e}")
+                df_combined = df_placeholder
+        else:
+            df_combined = df_placeholder
+        
+        # Ensure column order
+        column_order = ['session_id', 'qr_id', 'defect_label', 'time']
+        df_combined = df_combined[column_order]
+        df_combined.to_csv(CSV_PATH, index=False)
+        print(f"Created session placeholder for: {session_id}")
+        
+    except Exception as e:
+        print(f"Error creating session placeholder: {e}")
+
+def remove_session_placeholder(session_id: str):
+    """Remove placeholder entry for session (called when real products are found)"""
+    try:
+        if not os.path.exists(CSV_PATH):
+            return
+        
+        df = pd.read_csv(CSV_PATH)
+        
+        # Remove rows where session_id matches and qr_id is null/empty
+        df_filtered = df[~((df['session_id'] == session_id) & (df['qr_id'].isna() | (df['qr_id'] == '')))]
+        
+        # Save back to CSV
+        column_order = ['session_id', 'qr_id', 'defect_label', 'time']
+        df_filtered = df_filtered[column_order]
+        df_filtered.to_csv(CSV_PATH, index=False)
+        print(f"Removed session placeholder for: {session_id}")
+        
+    except Exception as e:
+        print(f"Error removing session placeholder: {e}")
+
 def detect_defects_in_frame(frame: np.ndarray, confidence_threshold: float = 0.25) -> List[Dict[str, Any]]:
     """Detect defects using YOLO model and return all detections with bounding boxes"""
     try:
@@ -529,6 +585,9 @@ def process_defect_first_pipeline(video_path: str, session_id: str) -> Tuple[str
     total_detections = 0
     total_qr_found = 0
     
+    # Track if any products were found (to decide whether to remove placeholder)
+    products_found = False
+    
     print("Starting defect-first video processing...")
     processing_status[session_id]["current_stage"] = "processing_frames"
     start_time = time.time()
@@ -588,6 +647,9 @@ def process_defect_first_pipeline(video_path: str, session_id: str) -> Tuple[str
                             # Only track and save if confidence >= 0.5
                             if confidence >= 0.5:
                                 track_code_detection_history(session_id, code_id, defect_label, frame_count)
+                                # Mark that products were found
+                                if not products_found:
+                                    products_found = True
                             
                             # Annotate frame with code data (only for code detections)
                             annotated_frame = annotate_frame_with_defect(
@@ -635,6 +697,10 @@ def process_defect_first_pipeline(video_path: str, session_id: str) -> Tuple[str
                 "time": detection_time
             }
             results.append(result)
+    
+    # Remove placeholder if products were found
+    if products_found and results:
+        remove_session_placeholder(session_id)
     
     total_time = time.time() - start_time
     total_min, total_sec = divmod(int(total_time), 60)
@@ -791,6 +857,9 @@ async def websocket_realtime_detection(websocket: WebSocket, session_id: str):
     # Clean old videos before starting new real-time session
     clean_old_videos()
     
+    # Create session placeholder as soon as WebSocket session starts
+    create_session_placeholder(session_id)
+    
     # Initialize session tracking
     session_qr_tracker[session_id] = set()
     session_qr_history[session_id] = {}
@@ -798,6 +867,9 @@ async def websocket_realtime_detection(websocket: WebSocket, session_id: str):
     
     # List to store annotated frames for video saving
     annotated_frames = []
+    
+    # Track if any products were found (to decide whether to remove placeholder)
+    products_found = False
     
     try:
         await websocket.send_text(json.dumps({
@@ -828,6 +900,12 @@ async def websocket_realtime_detection(websocket: WebSocket, session_id: str):
                     
                     # Process frame for real-time detection
                     annotated_frame, results = await process_frame_realtime(frame, session_id, frame_count)
+                    
+                    # Check if any QR detections with high confidence were found
+                    if results['qr_detections']:
+                        high_conf_detections = [d for d in results['qr_detections'] if d['confidence'] >= 0.5]
+                        if high_conf_detections and not products_found:
+                            products_found = True
                     
                     # Store annotated frame for video saving
                     annotated_frames.append(annotated_frame.copy())
@@ -875,9 +953,11 @@ async def websocket_realtime_detection(websocket: WebSocket, session_id: str):
                         }
                         final_results.append(result)
                 
-                # Save final results to CSV
+                # Save final results to CSV and remove placeholder if products found
                 if final_results:
                     save_defect_results_to_csv(final_results)
+                    if products_found:
+                        remove_session_placeholder(session_id)
                     print(f"WebSocket session {session_id}: Saved {len(final_results)} QR results to CSV")
                 else:
                     print(f"WebSocket session {session_id}: No results to save")
@@ -982,6 +1062,9 @@ async def process_defect_video(background_tasks: BackgroundTasks, file: UploadFi
         
         session_id = str(uuid.uuid4())[:8]
         
+        # Create session placeholder as soon as video processing starts
+        create_session_placeholder(session_id)
+        
         # Initialize processing status
         processing_status[session_id] = {
             "status": "queued",
@@ -1069,10 +1152,27 @@ async def get_session_details(session_id: str):
         if len(session_data) == 0:
             return JSONResponse(content={"error": f"Session not found: {session_id}"}, status_code=404)
         
+        # Check if this is a placeholder session (no actual products detected)
+        has_products = not (session_data['qr_id'].isna().all() or (session_data['qr_id'] == '').all())
+        
+        if not has_products:
+            # Return zero counts for sessions with no detected products
+            return JSONResponse(content={
+                "session_id": session_id,
+                "video_name": f"{session_id}_no_products_detected",
+                "total_products": 0,
+                "defective_count": 0,
+                "non_defective_count": 0,
+                "defective_products": []
+            })
+        
+        # Filter out placeholder rows (where qr_id is null/empty) for actual product counting
+        actual_products = session_data[session_data['qr_id'].notna() & (session_data['qr_id'] != '')]
+        
         # Calculate counts
-        defective_count = len(session_data[session_data['defect_label'] == 'defective'])
-        non_defective_count = len(session_data[session_data['defect_label'] == 'not defective'])
-        total_products = len(session_data)
+        defective_count = len(actual_products[actual_products['defect_label'] == 'defective'])
+        non_defective_count = len(actual_products[actual_products['defect_label'] == 'not defective'])
+        total_products = len(actual_products)
         
         # Find the video file
         possible_files = [
@@ -1093,7 +1193,7 @@ async def get_session_details(session_id: str):
         
         # Get defective product details only
         defective_products = []
-        defective_data = session_data[session_data['defect_label'] == 'defective']
+        defective_data = actual_products[actual_products['defect_label'] == 'defective']
         
         for _, row in defective_data.iterrows():
             defective_products.append({
