@@ -1,0 +1,21 @@
+model_path: training/versions/v2_0/defect_detector/models/exported/best.onnx
+model_version: "1.0"
+conf_thres: 0.6
+iou_thres: 0.6
+device: auto
+
+# Single-box tracking (smooth, stable)
+tracking:
+  iou_threshold: 0.35   # min IoU to consider same box
+  bbox_smooth_alpha: 0.6  # 1=no smooth, lower=more smooth
+
+# Defect voting and entry/exit (less aggressive, smoother decisions)
+stability:
+  min_frames: 10        # frames before box is "inside"
+  max_missed: 9        # missed frames before exit
+  vote_window: 5       # votes kept per track
+  vote_threshold: 4    # defect votes needed to call DEFECT (out of window)
+
+# Defect rendering when box is partially out of frame (only affects drawing, not tracking)
+rendering:
+  visibility_threshold: 0.2  # draw defect only if visibility (intersection/frame) >= 20%; use 0 for any partial

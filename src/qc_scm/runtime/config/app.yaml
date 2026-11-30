@@ -1,0 +1,22 @@
+# Optional CORS configuration.
+# Leave empty or omit to allow all origins (works for localhost, LAN, remote).
+# To restrict origins (e.g. production), list them:
+#   cors_origins:
+#     - "http://localhost:3000"
+#     - "https://myapp.example.com"
+cors_origins: []
+
+# Default values for session structured fields
+session_defaults:
+  telemetry:
+    rpm_actual: 0
+    predicted_temp: 0
+    torque: 0
+  control:
+    machine_status: "idle"
+    command_state: "on"
+    emergency_state: "normal"
+    target_speed: 160
+  config:
+    max_temp: 80
+    max_amps: 10

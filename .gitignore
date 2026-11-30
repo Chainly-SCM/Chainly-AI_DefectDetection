@@ -1,0 +1,51 @@
+# Python cache / compiled files
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*$py.class
+*.so
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Testing / tooling cache
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Logs / temporary files
+*.log
+temp.html
+
+# Secrets / local environment
+.env
+.env.*
+!.env.example
+*.pem
+
+# Firebase / service-account credentials
+*firebase-adminsdk*.json
+**/firebase*adminsdk*.json
+**/*credentials*.json
+**/firebase.yaml
+src/qc_scm/runtime/.session_data/
+
+# Local service-manager state
+dashboard/service_manager_state.json
+dashboard/service.log

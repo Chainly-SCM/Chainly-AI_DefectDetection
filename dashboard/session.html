@@ -1,0 +1,745 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>QC-SCM | Session Monitor</title>
+    <link rel="stylesheet" href="theme.css">
+    <style>
+        :root {
+            --bg: #f4f5f7;
+            --card-bg: #ffffff;
+            --green: #10a37f;
+            --green-dark: #0e8e6d;
+            --green-light: #e7f7f1;
+            --text-main: #1f2430;
+            --text-sub: #7c8696;
+            --border: #e7e9ee;
+            --red: #e0453f;
+            --red-bg: #fdeceb;
+        }
+
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            background: var(--bg);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            color: var(--text-main);
+            padding: 24px;
+        }
+
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            display: flex;
+            flex-direction: column;
+            gap: 20px;
+        }
+
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .back-link {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            text-decoration: none;
+            color: var(--text-sub);
+            font-weight: 600;
+            padding: 8px 14px;
+            border-radius: 9px;
+            border: 1px solid var(--border);
+            background: #fff;
+            font-size: 14px;
+            transition: all 0.15s ease;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+        }
+
+        .back-link:hover {
+            color: var(--text-main);
+            background: #f3f4f6;
+            border-color: #c8ccd4;
+        }
+
+        .card {
+            background: var(--card-bg);
+            border: 1px solid var(--border);
+            border-radius: 16px;
+            padding: 24px;
+            box-shadow: 0 1px 4px rgba(0,0,0,0.05);
+        }
+
+        .session-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            margin-bottom: 24px;
+        }
+
+        .session-info h1 {
+            margin: 0 0 8px 0;
+            font-size: 24px;
+            font-weight: 700;
+        }
+
+        .badge-row {
+            display: flex;
+            gap: 12px;
+        }
+
+        .badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 6px 12px;
+            border-radius: 20px;
+            font-size: 13px;
+            font-weight: 600;
+        }
+
+        .badge-active { background: var(--green-light); color: var(--green-dark); }
+        .badge-viewers { background: #eef2ff; color: #4338ca; }
+
+        .btn-close-session {
+            background: linear-gradient(135deg, var(--red) 0%, #c83d37 100%);
+            color: #fff;
+            border: none;
+            padding: 12px 24px;
+            border-radius: 10px;
+            font-weight: 700;
+            font-size: 15px;
+            cursor: pointer;
+            box-shadow: 0 4px 14px rgba(224, 69, 63, 0.35);
+            transition: all 0.18s ease;
+        }
+
+        .btn-close-session:hover {
+            box-shadow: 0 7px 20px rgba(224, 69, 63, 0.45);
+            transform: translateY(-1px);
+        }
+
+        .btn-close-session:active {
+            transform: translateY(0);
+        }
+
+        /* Stream Section */
+        .stream-container {
+            width: 100%;
+            aspect-ratio: auto;
+            min-height: 360px;
+            background: #000;
+            border-radius: 12px;
+            overflow: hidden;
+            position: relative;
+            margin-bottom: 24px;
+            border: 1px solid var(--border);
+        }
+
+        .stream-img {
+            width: 100%;
+            height: auto;
+            min-height: 360px;
+            display: block;
+            object-fit: contain;
+            opacity: 1 !important;
+            filter: none !important;
+        }
+
+        .roi-editor {
+            position: absolute;
+            inset: 0;
+            pointer-events: auto;
+            display: none;
+            z-index: 4;
+            cursor: crosshair;
+        }
+
+        .roi-mask {
+            position: absolute;
+            pointer-events: none;
+            display: none;
+        }
+
+        .roi-box {
+            position: absolute;
+            border: 3px solid var(--accent);
+            border-radius: 12px;
+            box-shadow:
+                0 0 0 1px rgba(255,255,255,.9),
+                0 0 18px rgba(240,75,36,.75),
+                0 0 0 9999px rgba(55, 62, 72, .52);
+            background: rgba(240, 75, 36, .05);
+            cursor: move;
+            touch-action: none;
+        }
+
+        .roi-handle {
+            position: absolute;
+            width: 16px;
+            height: 16px;
+            border: 2px solid #fff;
+            border-radius: 5px;
+            background: var(--accent);
+            box-shadow: 0 2px 8px rgba(80, 35, 20, .45);
+            touch-action: none;
+        }
+
+        .roi-handle.tl { left: -9px; top: -9px; cursor: nwse-resize; }
+        .roi-handle.tr { right: -9px; top: -9px; cursor: nesw-resize; }
+        .roi-handle.bl { left: -9px; bottom: -9px; cursor: nesw-resize; }
+        .roi-handle.br { right: -9px; bottom: -9px; cursor: nwse-resize; }
+
+        .roi-help {
+            position: absolute;
+            right: 14px;
+            bottom: 14px;
+            padding: 7px 10px;
+            border-radius: 7px;
+            background: rgba(20, 20, 20, .68);
+            color: #fff;
+            font-size: 11px;
+            pointer-events: none;
+        }
+
+        .stream-overlay {
+            position: absolute;
+            top: 16px;
+            left: 16px;
+            background: rgba(0,0,0,0.5);
+            color: #fff;
+            padding: 6px 12px;
+            border-radius: 6px;
+            font-size: 12px;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .live-dot {
+            width: 8px;
+            height: 8px;
+            background: var(--red);
+            border-radius: 50%;
+            animation: blink 1s infinite;
+        }
+
+        @keyframes blink {
+            0% { opacity: 1; }
+            50% { opacity: 0.3; }
+            100% { opacity: 1; }
+        }
+
+        /* Info Grid */
+        .info-grid {
+            display: grid;
+            grid-template-columns: repeat(5, 1fr);
+            gap: 16px;
+            margin-top: 0;
+        }
+        .info-card {
+            background: #f7f8fa;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 16px;
+        }
+        .info-card .label {
+            font-size: 12px;
+            color: var(--text-sub);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            font-weight: 600;
+            margin-bottom: 8px;
+        }
+        .info-card .value {
+            font-size: 18px;
+            font-weight: 700;
+            color: var(--text-main);
+        }
+
+        /* Session log section */
+        .logs-section {
+            margin-top: 24px;
+        }
+        .logs-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 12px;
+        }
+        .logs-title {
+            font-size: 16px;
+            font-weight: 700;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+        .log-window {
+            background: #fbfbfc;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 14px 16px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 12.5px;
+            line-height: 1.8;
+            height: 260px;
+            overflow-y: auto;
+        }
+        .log-line { display: flex; gap: 12px; white-space: nowrap; }
+        .log-time { color: var(--text-sub); min-width: 60px; flex-shrink: 0; }
+        .log-text { color: #475065; }
+        .log-green { color: var(--green-dark); font-weight: 600; }
+
+        @media (max-width: 800px) {
+            .info-grid { grid-template-columns: repeat(2, 1fr); }
+        }
+        @media (max-width: 520px) {
+            .info-grid { grid-template-columns: 1fr; }
+        }
+
+        .notification {
+            position: fixed; bottom: 24px; right: 24px;
+            background: var(--green); color: #fff;
+            padding: 13px 22px; border-radius: 12px;
+            font-weight: 600; display: none; z-index: 1100;
+            box-shadow: 0 6px 20px rgba(0,0,0,0.18);
+            font-size: 14.5px;
+            animation: slideUp 0.25s ease;
+        }
+
+        @keyframes slideUp {
+            from { transform: translateY(10px); opacity: 0; }
+            to { transform: translateY(0); opacity: 1; }
+        }
+    </style>
+    <link rel="stylesheet" href="theme.css">
+</head>
+<body>
+
+    <div class="container">
+        <div class="brand-bar">
+            <a class="brand" href="index.html">
+                <span class="brand-mark"><iframe class="brand-logo-frame" src="brand-logo.html?color=%23F04B24" title="QC-SCM logo" tabindex="-1"></iframe></span>
+                <span class="brand-copy"><strong>QC-SCM</strong><small>INDUSTRIAL QUALITY CONTROL</small></span>
+            </a>
+            <span class="page-kicker">LIVE INSPECTION</span>
+        </div>
+        <div class="header">
+            <a href="reports.html" class="back-link">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                    <line x1="19" y1="12" x2="5" y2="12" />
+                    <polyline points="12 19 5 12 12 5" />
+                </svg>
+                Back to Reports
+            </a>
+        </div>
+
+        <div class="card">
+            <div class="session-header">
+                <div class="session-info">
+                    <h1 id="reportIdDisplay">Report ID: --</h1>
+                    <div class="badge-row">
+                        <span class="badge badge-active" id="statusBadge"><span class="live-dot" style="background:var(--green); animation:none;"></span> <span id="statusDisplay">Checking...</span></span>
+                        <span class="badge badge-viewers">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                                <circle cx="12" cy="12" r="3" />
+                            </svg>
+                            <span id="viewersDisplay">0 Viewers</span>
+                        </span>
+                    </div>
+                </div>
+                <button class="btn-close-session" id="closeSessionBtn">Close Session</button>
+            </div>
+
+            <div class="stream-container">
+                <div class="stream-overlay">
+                    <span class="live-dot"></span>
+                    Live Detection Stream
+                </div>
+                <img id="videoFeed" src="" alt="Live Video Feed" class="stream-img">
+                <div class="roi-editor" id="roiEditor" aria-label="Editable detection region">
+                    <div class="roi-mask" id="roiMask"></div>
+                    <div class="roi-box" id="roiBox" title="Drag to move detection area">
+                        <span class="roi-handle tl" data-handle="tl"></span>
+                        <span class="roi-handle tr" data-handle="tr"></span>
+                        <span class="roi-handle bl" data-handle="bl"></span>
+                        <span class="roi-handle br" data-handle="br"></span>
+                    </div>
+                    <div class="roi-help">Drag to draw. Move or resize the orange detection area.</div>
+                </div>
+            </div>
+
+            <div class="info-grid">
+                <div class="info-card">
+                    <div class="label">Total</div>
+                    <div class="value" id="totalCount">0</div>
+                </div>
+                <div class="info-card">
+                    <div class="label">Defect</div>
+                    <div class="value" id="defectCount" style="color:var(--red);">0</div>
+                </div>
+                <div class="info-card">
+                    <div class="label">OK</div>
+                    <div class="value" id="okCount" style="color:var(--green-dark);">0</div>
+                </div>
+                <div class="info-card">
+                    <div class="label">FPS</div>
+                    <div class="value" id="fpsCardValue">0.0</div>
+                </div>
+                <div class="info-card">
+                    <div class="label">Date</div>
+                    <div class="value" id="sessionDate" style="font-size:14px;">--</div>
+                </div>
+            </div>
+            <div class="session-meta" style="display:flex; gap:18px; flex-wrap:wrap; margin-top:14px; color:var(--text-sub); font-size:13px;">
+                <span>Started: <strong id="startedAt">--</strong></span>
+                <span>API: <strong id="apiEndpoint">http://localhost:8000</strong></span>
+            </div>
+
+            <div class="logs-section">
+                <div class="logs-head">
+                    <div class="logs-title">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <polyline points="4 17 10 11 4 5"></polyline>
+                            <line x1="12" y1="19" x2="20" y2="19"></line>
+                        </svg>
+                        Session-Specific Logs
+                    </div>
+                    <span style="font-size:12px; color:var(--text-sub);">Updated every 2s</span>
+                </div>
+                <div class="log-window" id="sessionLogs">
+                    <div class="log-line" style="justify-content:center; color:var(--text-sub);">
+                        <span class="log-text">Loading session logs...</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="notification" id="notification"></div>
+
+    <script>
+        const API_BASE = "http://localhost:8000";
+        const MANAGER_API = "http://localhost:8080";
+        const urlParams = new URLSearchParams(window.location.search);
+        const reportId = urlParams.get('report_id');
+
+        if (!reportId) {
+            window.location.href = "index.html";
+        }
+
+        let lastSessionLogJSON = "";
+        let startTime = null;
+        let roi = null;
+        let roiUpdateTimer = null;
+        let roiRetryTimer = null;
+
+        const streamUrl = `${API_BASE}/video_feed?report_id=${encodeURIComponent(reportId)}`;
+        document.getElementById("reportIdDisplay").textContent = `Report ID: ${reportId}`;
+        document.getElementById("videoFeed").src = streamUrl;
+        document.getElementById("apiEndpoint").textContent = API_BASE;
+        installRoiDragging();
+        loadRoi();
+        roiRetryTimer = setInterval(loadRoi, 1000);
+        updateSessionStats();
+        setInterval(updateSessionStats, 1000);
+
+        function positionRoiEditor() {
+            const image = document.getElementById("videoFeed");
+            const editor = document.getElementById("roiEditor");
+            if (!roi || !roi.canvas_width || !roi.canvas_height) return;
+            const bounds = image.getBoundingClientRect();
+            const frameRatio = roi.canvas_width / roi.canvas_height;
+            const boxRatio = bounds.width / bounds.height;
+            let contentWidth = bounds.width;
+            let contentHeight = bounds.height;
+            let contentLeft = 0;
+            let contentTop = 0;
+            if (boxRatio > frameRatio) {
+                contentWidth = bounds.height * frameRatio;
+                contentLeft = (bounds.width - contentWidth) / 2;
+            } else {
+                contentHeight = bounds.width / frameRatio;
+                contentTop = (bounds.height - contentHeight) / 2;
+            }
+            const style = editor.style;
+            style.setProperty("--content-left", `${contentLeft}px`);
+            style.setProperty("--content-top", `${contentTop}px`);
+            style.setProperty("--content-width", `${contentWidth}px`);
+            style.setProperty("--content-height", `${contentHeight}px`);
+            const x = value => contentLeft + (value / roi.canvas_width) * contentWidth;
+            const y = value => contentTop + (value / roi.canvas_height) * contentHeight;
+            const roiBox = document.getElementById("roiBox");
+            roiBox.style.left = `${x(roi.left_x)}px`;
+            roiBox.style.top = `${y(roi.top_y)}px`;
+            roiBox.style.width = `${x(roi.right_x) - x(roi.left_x)}px`;
+            roiBox.style.height = `${y(roi.bottom_y) - y(roi.top_y)}px`;
+        }
+
+        async function loadRoi() {
+            try {
+                const res = await fetch(`${API_BASE}/api/reports/${encodeURIComponent(reportId)}/roi`);
+                if (!res.ok) {
+                    if (res.status === 404) {
+                        document.getElementById("roiEditor").style.display = "none";
+                        document.getElementById("videoFeed").removeAttribute("src");
+                        document.getElementById("statusDisplay").textContent = "Closed / Not Found";
+                        if (roiRetryTimer) {
+                            clearInterval(roiRetryTimer);
+                            roiRetryTimer = null;
+                        }
+                    }
+                    return;
+                }
+                const data = await res.json();
+                roi = {
+                    ...data,
+                    canvas_width: data.frame_width,
+                    canvas_height: data.frame_height
+                };
+                document.getElementById("roiEditor").style.display = "block";
+                positionRoiEditor();
+                if (roiRetryTimer) {
+                    clearInterval(roiRetryTimer);
+                    roiRetryTimer = null;
+                }
+            } catch (err) {
+                // The session pipeline may still be starting.
+            }
+        }
+
+        function scheduleRoiUpdate() {
+            clearTimeout(roiUpdateTimer);
+            roiUpdateTimer = setTimeout(async () => {
+                try {
+                    const response = await fetch(`${API_BASE}/api/reports/${encodeURIComponent(reportId)}/roi`, {
+                        method: "PATCH",
+                        headers: {"Content-Type": "application/json"},
+                        body: JSON.stringify({
+                            left_x: Math.round(roi.left_x),
+                            right_x: Math.round(roi.right_x),
+                            top_y: Math.round(roi.top_y),
+                            bottom_y: Math.round(roi.bottom_y)
+                        })
+                    });
+                    if (response.ok) {
+                        const applied = await response.json();
+                        roi = {
+                            ...roi,
+                            ...applied,
+                            canvas_width: applied.frame_width,
+                            canvas_height: applied.frame_height
+                        };
+                        positionRoiEditor();
+                        showNotification("Detection area updated", "success");
+                        return;
+                    }
+                    if (response.status === 409) {
+                            showNotification("Detection service is still preparing this session. Retrying...", "info");
+                            scheduleRoiUpdate();
+                            return;
+                    }
+                    if (response.status === 404) {
+                            document.getElementById("roiEditor").style.display = "none";
+                            showNotification("This session has been closed. Open a new session to edit the detection area.", "error");
+                            return;
+                    }
+                    throw new Error(`ROI update failed (${response.status})`);
+                } catch (err) {
+                    showNotification("Could not update the detection area. The service may be temporarily unavailable.", "error");
+                }
+            }, 80);
+        }
+
+        function installRoiDragging() {
+            const image = document.getElementById("videoFeed");
+            const editor = document.getElementById("roiEditor");
+            const boxElement = document.getElementById("roiBox");
+            const minSize = 30;
+            const begin = (event, mode) => {
+                if (!roi) return;
+                event.preventDefault();
+                event.stopPropagation();
+                const bounds = image.getBoundingClientRect();
+                const frameRatio = roi.canvas_width / roi.canvas_height;
+                const boxRatio = bounds.width / bounds.height;
+                const contentWidth = boxRatio > frameRatio ? bounds.height * frameRatio : bounds.width;
+                const contentHeight = boxRatio > frameRatio ? bounds.height : bounds.width / frameRatio;
+                const contentLeft = (bounds.width - contentWidth) / 2;
+                const contentTop = (bounds.height - contentHeight) / 2;
+                const scaleX = roi.canvas_width / contentWidth;
+                const scaleY = roi.canvas_height / contentHeight;
+                const startX = (event.clientX - bounds.left - contentLeft) * scaleX;
+                const startY = (event.clientY - bounds.top - contentTop) * scaleY;
+                const initial = {...roi};
+                const move = moveEvent => {
+                    const dx = (moveEvent.clientX - event.clientX) * scaleX;
+                    const dy = (moveEvent.clientY - event.clientY) * scaleY;
+                    if (mode === "draw") {
+                        roi.left_x = Math.max(0, Math.min(initial.canvas_width - minSize, startX));
+                        roi.right_x = Math.max(minSize, Math.min(initial.canvas_width, startX + dx));
+                        roi.top_y = Math.max(0, Math.min(initial.canvas_height - minSize, startY));
+                        roi.bottom_y = Math.max(minSize, Math.min(initial.canvas_height, startY + dy));
+                        if (roi.right_x < roi.left_x) [roi.left_x, roi.right_x] = [roi.right_x, roi.left_x];
+                        if (roi.bottom_y < roi.top_y) [roi.top_y, roi.bottom_y] = [roi.bottom_y, roi.top_y];
+                    } else if (mode === "move") {
+                        const width = initial.right_x - initial.left_x;
+                        const height = initial.bottom_y - initial.top_y;
+                        roi.left_x = Math.max(0, Math.min(roi.canvas_width - width, initial.left_x + dx));
+                        roi.right_x = roi.left_x + width;
+                        roi.top_y = Math.max(0, Math.min(roi.canvas_height - height, initial.top_y + dy));
+                        roi.bottom_y = roi.top_y + height;
+                    } else {
+                        if (mode.includes("l")) roi.left_x = Math.max(0, Math.min(initial.right_x - minSize, initial.left_x + dx));
+                        if (mode.includes("r")) roi.right_x = Math.min(roi.canvas_width, Math.max(initial.left_x + minSize, initial.right_x + dx));
+                        if (mode.includes("t")) roi.top_y = Math.max(0, Math.min(initial.bottom_y - minSize, initial.top_y + dy));
+                        if (mode.includes("b")) roi.bottom_y = Math.min(roi.canvas_height, Math.max(initial.top_y + minSize, initial.bottom_y + dy));
+                    }
+                    positionRoiEditor();
+                    scheduleRoiUpdate();
+                };
+                const stop = () => {
+                    document.removeEventListener("pointermove", move);
+                    document.removeEventListener("pointerup", stop);
+                };
+                document.addEventListener("pointermove", move);
+                document.addEventListener("pointerup", stop);
+            };
+            boxElement.addEventListener("pointerdown", event => begin(event, event.target.dataset.handle || "move"));
+            editor.addEventListener("pointerdown", event => {
+                if (event.target === editor || event.target.id === "roiMask") begin(event, "draw");
+            });
+            image.addEventListener("load", positionRoiEditor);
+            window.addEventListener("resize", positionRoiEditor);
+        }
+
+        async function updateSessionStats() {
+            try {
+                const res = await fetch(`${API_BASE}/api/reports/${encodeURIComponent(reportId)}/stats`);
+                if (!res.ok) return;
+                const data = await res.json();
+                document.getElementById("totalCount").textContent = data.total;
+                document.getElementById("defectCount").textContent = data.defect;
+                document.getElementById("okCount").textContent = data.ok;
+                const fps = Number(data.fps || 0).toFixed(1);
+                document.getElementById("fpsCardValue").textContent = fps;
+                document.getElementById("sessionDate").textContent =
+                    new Date(data.started_at || Date.now()).toLocaleDateString();
+                if (data.started_at && !startTime) {
+                    startTime = new Date(data.started_at);
+                    document.getElementById("startedAt").textContent = startTime.toLocaleString();
+                }
+            } catch (err) {
+                // Session status polling reports service availability separately.
+            }
+        }
+
+        async function updateSessionDetails() {
+            const statusBadge = document.getElementById("statusBadge");
+            const statusDisplay = document.getElementById("statusDisplay");
+
+            try {
+                const res = await fetch(`${API_BASE}/api/reports`);
+                const reports = await res.json();
+                const current = reports.find(r => r.report_id === reportId);
+
+                if (current) {
+                    document.getElementById("viewersDisplay").textContent = `${current.viewers_count || 0} Viewers`;
+                    statusDisplay.textContent = "Active";
+                    statusBadge.style.background = "var(--green-light)";
+                    statusBadge.style.color = "var(--green-dark)";
+                    statusBadge.querySelector('.live-dot').style.background = "var(--green)";
+                    if (!startTime) {
+                        startTime = new Date();
+                        document.getElementById("startedAt").textContent = startTime.toLocaleString();
+                    }
+                } else {
+                    statusDisplay.textContent = "Closed / Not Found";
+                    statusBadge.style.background = "var(--red-bg)";
+                    statusBadge.style.color = "var(--red)";
+                    statusBadge.querySelector('.live-dot').style.background = "var(--red)";
+                    showNotification("Session is no longer active", "error");
+                }
+            } catch (err) {
+                statusDisplay.textContent = "API Unreachable";
+                statusBadge.style.background = "#fef3c7";
+                statusBadge.style.color = "#b45309";
+                statusBadge.querySelector('.live-dot').style.background = "#f59e0b";
+            }
+        }
+
+        async function pollSessionLogs() {
+            const logsEl = document.getElementById("sessionLogs");
+            try {
+                const res = await fetch(`${MANAGER_API}/logs/${encodeURIComponent(reportId)}`);
+                if (!res.ok) throw new Error("bad response");
+                const data = await res.json();
+                const cur = JSON.stringify(data.lines);
+                if (cur === lastSessionLogJSON) return;
+                lastSessionLogJSON = cur;
+
+                logsEl.innerHTML = "";
+                if (!data.lines || data.lines.length === 0) {
+                    logsEl.innerHTML = `<div class="log-line" style="justify-content:center; color:var(--text-sub);">
+                        <span class="log-text">No session-specific logs yet. Events will appear here when they happen.</span>
+                    </div>`;
+                    return;
+                }
+                data.lines.forEach(line => {
+                    const div = document.createElement("div");
+                    div.className = "log-line";
+                    const timeMatch = line.match(/^(\d{2}:\d{2}:\d{2}|\d{2}:\d{2})(?:\s+|-|\s+[A-Z]+\s+)\s*(.*)$/);
+                    let t = "", txt = line;
+                    if (timeMatch) { t = timeMatch[1]; txt = timeMatch[2]; }
+                    const isGood = /opened|initialized|healthy|started|success/i.test(txt);
+                    div.innerHTML = `<span class="log-time">${t}</span><span class="log-text ${isGood ? 'log-green':''}">${txt}</span>`;
+                    logsEl.appendChild(div);
+                });
+                logsEl.scrollTop = logsEl.scrollHeight;
+            } catch (err) {
+                // Service manager offline - keep stale data
+            }
+        }
+
+        document.getElementById("closeSessionBtn").onclick = async () => {
+            if (!confirm(`Are you sure you want to close session ${reportId}?`)) return;
+
+            try {
+                const res = await fetch(`${API_BASE}/api/reports/close`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ report_id: reportId })
+                });
+
+                if (res.ok) {
+                    showNotification("Session closed successfully");
+                    setTimeout(() => window.location.href = "reports.html", 1500);
+                } else {
+                    showNotification("Failed to close session", "error");
+                }
+            } catch (err) {
+                showNotification("Error connecting to API", "error");
+            }
+        };
+
+        function showNotification(msg, type="success") {
+            const n = document.getElementById("notification");
+            n.textContent = msg;
+            n.style.background = type === "success" ? "var(--green)" : "var(--red)";
+            n.style.display = "block";
+            setTimeout(() => n.style.display = "none", 3000);
+        }
+
+        updateSessionDetails();
+        pollSessionLogs();
+        setInterval(updateSessionDetails, 5000);
+        setInterval(pollSessionLogs, 2000);
+    </script>
+</body>
+</html>
