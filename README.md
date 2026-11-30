@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="Assets/Chainly.png" alt="Chainly Logo" width="180"/>
+</p>
+
 # QC-SCM
 
 ## Real-Time Industrial Defect Detection System
@@ -560,3 +564,7 @@ Keep changes focused. Do not commit:
 - [Runtime guide](src/qc_scm/runtime/README.md)
 - [Configuration guide](src/qc_scm/runtime/config/README.md)
 - [Runtime core notes](src/qc_scm/runtime/core/README.md)
+
+<p align="center">
+  <img src="Assets/Logo.png" alt="Chainly Logo with Name" width="220"/>
+</p>
